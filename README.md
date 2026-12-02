@@ -280,3 +280,7 @@ failures or counter discontinuities can leave incomplete coverage. Decreasing
 or duplicate total counters are ignored as stale snapshots. A turn with no
 reported usage has no ledger row. Configured model metadata is descriptive,
 not proof that every request used that model, and no dollar estimate is made.
+
+## Harness adapters
+
+The worker uses a shared runtime and a harness adapter boundary, with Codex as the first adapter. See [the interface contract](docs/harnesses.md) for typed operations/events, capability negotiation, persistence and adding another backend. Older workers keep their existing browser protocol. New worker backups should also preserve the sibling `*.harness.json` identity marker.

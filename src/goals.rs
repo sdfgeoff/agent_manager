@@ -1,5 +1,5 @@
 //! Native Codex goals stay authoritative; only agent-pause restoration is journaled here.
-use crate::codex::Codex;
+use crate::runtime::Runtime;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,9 +30,12 @@ pub fn unsupported(error: &anyhow::Error) -> bool {
         || text.contains("unknown test method")
         || (text.contains("goal") && (text.contains("disabled") || text.contains("not enabled")))
 }
-pub async fn read_optional(codex: &Arc<Codex>, thread: &str) -> Result<Option<Value>> {
-    match codex
-        .call("thread/goal/get", serde_json::json!({"threadId":thread}))
+pub async fn read_optional(runtime: &Arc<Runtime>, thread: &str) -> Result<Option<Value>> {
+    match runtime
+        .perform(
+            crate::harness::Operation::GetGoal,
+            serde_json::json!({"threadId":thread}),
+        )
         .await
     {
         Ok(value) => Ok(value.get("goal").filter(|g| !g.is_null()).cloned()),

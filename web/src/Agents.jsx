@@ -141,7 +141,36 @@ export function FolderPicker({ worker, value, onChange }) {
     </>
   );
 }
-export function CodexFields({ config, setConfig, models = [] }) {
+export function HarnessFields({ config, setConfig, models = [], harness }) {
+  const policies = harness?.approvalPolicies || [
+    "on-request",
+    "untrusted",
+    "never",
+  ];
+  const modes = harness?.sandboxModes || [
+    "workspace-write",
+    "read-only",
+    "danger-full-access",
+  ];
+  const choices = (supported, selected) => [
+    ...new Set([...supported, selected].filter(Boolean)),
+  ];
+  const efforts = harness?.reasoningEfforts || [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+  ];
+  const policyLabels = {
+    "on-request": "When requested",
+    untrusted: "Untrusted commands",
+    never: "Never ask",
+  };
+  const modeLabels = {
+    "workspace-write": "Write in working folder",
+    "read-only": "Read only",
+    "danger-full-access": "Full access as worker user",
+  };
   return (
     <>
       <label>
@@ -161,20 +190,22 @@ export function CodexFields({ config, setConfig, models = [] }) {
         </datalist>
       </label>
       <div className="form-columns">
-        <label>
-          Reasoning effort
-          <select
-            value={config.effort || ""}
-            onChange={(e) =>
-              setConfig((c) => ({ ...c, effort: e.target.value }))
-            }
-          >
-            <option value="">Default</option>
-            {["low", "medium", "high", "xhigh"].map((e) => (
-              <option key={e}>{e}</option>
-            ))}
-          </select>
-        </label>
+        {efforts.length > 0 && (
+          <label>
+            Reasoning effort
+            <select
+              value={config.effort || ""}
+              onChange={(e) =>
+                setConfig((c) => ({ ...c, effort: e.target.value }))
+              }
+            >
+              <option value="">Default</option>
+              {efforts.map((e) => (
+                <option key={e}>{e}</option>
+              ))}
+            </select>
+          </label>
+        )}
         <label>
           Approval policy
           <select
@@ -183,9 +214,18 @@ export function CodexFields({ config, setConfig, models = [] }) {
               setConfig((c) => ({ ...c, approvalPolicy: e.target.value }))
             }
           >
-            <option value="on-request">When requested</option>
-            <option value="untrusted">Untrusted commands</option>
-            <option value="never">Never ask</option>
+            {choices(policies, config.approvalPolicy || "on-request").map(
+              (value) => (
+                <option
+                  key={value}
+                  value={value}
+                  disabled={!policies.includes(value)}
+                >
+                  {policyLabels[value] || value}
+                  {!policies.includes(value) ? " (unsupported)" : ""}
+                </option>
+              ),
+            )}
           </select>
         </label>
       </div>
@@ -197,22 +237,27 @@ export function CodexFields({ config, setConfig, models = [] }) {
             setConfig((c) => ({ ...c, sandbox: e.target.value }))
           }
         >
-          <option value="workspace-write">Write in working folder</option>
-          <option value="read-only">Read only</option>
-          <option value="danger-full-access">Full access as worker user</option>
+          {choices(modes, config.sandbox || "workspace-write").map((value) => (
+            <option key={value} value={value} disabled={!modes.includes(value)}>
+              {modeLabels[value] || value}
+              {!modes.includes(value) ? " (unsupported)" : ""}
+            </option>
+          ))}
         </select>
       </label>
     </>
   );
 }
-export function codexParams(config) {
+export function sessionParams(config, harness) {
   return {
     ...(config.model?.trim() ? { model: config.model.trim() } : {}),
     approvalPolicy: config.approvalPolicy || "on-request",
     sandbox: config.sandbox || "workspace-write",
-    ...(config.effort
-      ? { config: { model_reasoning_effort: config.effort } }
-      : {}),
+    ...(harness?.id
+      ? { reasoningEffort: config.effort || null }
+      : config.effort
+        ? { config: { model_reasoning_effort: config.effort } }
+        : {}),
   };
 }
 export function AgentDialog({ agent = null, source = null, onClose }) {
@@ -287,7 +332,13 @@ export function AgentDialog({ agent = null, source = null, onClose }) {
           persona,
           ...(source?.thread
             ? { thread: source.thread }
-            : { cwd, settings: codexParams(config) }),
+            : {
+                cwd,
+                settings: sessionParams(
+                  config,
+                  app.workers.find((w) => w.id === worker)?.harness,
+                ),
+              }),
         });
         created.current = result;
       }
@@ -371,10 +422,11 @@ export function AgentDialog({ agent = null, source = null, onClose }) {
               Working folder
               <FolderPicker worker={worker} value={cwd} onChange={setCwd} />
             </label>
-            <CodexFields
+            <HarnessFields
               config={config}
               setConfig={setConfig}
               models={models}
+              harness={app.workers.find((w) => w.id === worker)?.harness}
             />
           </>
         )}

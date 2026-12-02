@@ -1,6 +1,6 @@
 #[path = "../src/test_support.rs"]
 mod test_support;
-use agentmanager::{codex::Codex, worker};
+use agentmanager::{runtime::Runtime, worker};
 use serde_json::json;
 use std::{os::unix::fs::PermissionsExt, time::Duration};
 
@@ -11,7 +11,7 @@ async fn goals_preserve_usage_and_agent_pause_restores_only_unchanged_goals() {
     std::fs::write(&binary, include_str!("fixtures/codex.py")).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
     let catalog = dir.path().join("catalog.json");
-    let codex = Codex::spawn_managed(binary.to_str().unwrap(), Some(catalog.clone()))
+    let codex = Runtime::spawn_managed(binary.to_str().unwrap(), Some(catalog.clone()))
         .await
         .unwrap();
     let id = uuid::Uuid::new_v4().to_string();
@@ -186,7 +186,7 @@ async fn discovery_spans_cli_and_desktop_folders_and_keeps_empty_managed_session
         serde_json::to_vec(&saved).unwrap(),
     )
     .unwrap();
-    let codex = Codex::spawn(binary.to_str().unwrap()).await.unwrap();
+    let codex = Runtime::spawn(binary.to_str().unwrap()).await.unwrap();
     let empty = codex
         .call("thread/start", json!({"cwd":dir.path()}))
         .await
@@ -268,7 +268,7 @@ async fn approvals_survive_without_subscribers_and_can_only_be_answered_once() {
     let binary = dir.path().join("codex-test");
     std::fs::write(&binary, include_str!("fixtures/codex.py")).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let codex = Codex::spawn(binary.to_str().unwrap()).await.unwrap();
+    let codex = Runtime::spawn(binary.to_str().unwrap()).await.unwrap();
     let models = codex.call("model/list", json!({})).await.unwrap();
     assert_eq!(models["data"][0]["model"], "test-model");
     assert_eq!(
@@ -326,7 +326,7 @@ async fn approvals_survive_without_subscribers_and_can_only_be_answered_once() {
 #[tokio::test]
 #[ignore = "requires an installed, configured Codex CLI; read-only, no inference"]
 async fn installed_codex_handshake_and_models() {
-    let codex = Codex::spawn("codex").await.unwrap();
+    let codex = Runtime::spawn("codex").await.unwrap();
     let models = codex.call("model/list", json!({})).await.unwrap();
     assert!(models["data"].is_array());
 }
@@ -338,7 +338,7 @@ async fn installed_codex_session_lifecycle() {
     let binary = dir.path().join("isolated-codex");
     std::fs::write(&binary,"#!/usr/bin/env python3\nimport os,sys\nos.environ['CODEX_HOME']=sys.argv[0]+'.home'\nos.makedirs(os.environ['CODEX_HOME'],exist_ok=True)\nos.execvp('codex',['codex',*sys.argv[1:]])\n").unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let codex = Codex::spawn(binary.to_str().unwrap()).await.unwrap();
+    let codex = Runtime::spawn(binary.to_str().unwrap()).await.unwrap();
     let started=codex.call("thread/start",json!({"cwd":dir.path(),"sandbox":"read-only","approvalPolicy":"on-request","config":{"model_reasoning_effort":"medium","features.goals":true}})).await.unwrap();
     let id = started["thread"]["id"].as_str().unwrap();
     codex
@@ -408,7 +408,7 @@ async fn agent_persona_delivery_pause_and_journal_survive_worker_restart() {
     std::fs::write(&binary, include_str!("fixtures/codex.py")).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
     let catalog = dir.path().join("sessions.json");
-    let codex = Codex::spawn_managed(binary.to_str().unwrap(), Some(catalog.clone()))
+    let codex = Runtime::spawn_managed(binary.to_str().unwrap(), Some(catalog.clone()))
         .await
         .unwrap();
     let existing=codex.call("thread/start",json!({"cwd":dir.path(),"developerInstructions":"<persona>Remember conversations across channels.</persona>"})).await.unwrap();
@@ -499,7 +499,17 @@ async fn agent_persona_delivery_pause_and_journal_survive_worker_restart() {
         .is_err()
     );
     tokio::time::sleep(Duration::from_millis(30)).await;
-    let reopened = Codex::spawn_managed(binary.to_str().unwrap(), Some(catalog))
+    // Exercise pre-interface journals and catalogues: missing harness tags mean
+    // Codex, preserving the same session and recovery state.
+    let journal_path = catalog.with_extension("agents.json");
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+    for record in journal.as_object_mut().unwrap().values_mut() {
+        record.as_object_mut().unwrap().remove("harness");
+    }
+    std::fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    std::fs::remove_file(catalog.with_extension("harness.json")).unwrap();
+    let reopened = Runtime::spawn_managed(binary.to_str().unwrap(), Some(catalog))
         .await
         .unwrap();
     assert!(reopened.agents.paused(thread));
@@ -542,7 +552,7 @@ async fn missing_agent_session_is_an_error_and_never_allocates_a_replacement() {
     std::fs::write(&binary, include_str!("fixtures/codex.py")).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
     let catalog = dir.path().join("sessions.json");
-    let codex = Codex::spawn_managed(binary.to_str().unwrap(), Some(catalog.clone()))
+    let codex = Runtime::spawn_managed(binary.to_str().unwrap(), Some(catalog.clone()))
         .await
         .unwrap();
     let id = uuid::Uuid::new_v4().to_string();
@@ -553,7 +563,7 @@ async fn missing_agent_session_is_an_error_and_never_allocates_a_replacement() {
     assert_eq!(data[&id]["thread"], result["thread"]);
     // A fresh runtime with its original binding but no rollout must fail to resume.
     std::fs::write(binary.with_extension("state.json"), "{}").unwrap();
-    let reopened = Codex::spawn_managed(binary.to_str().unwrap(), Some(catalog))
+    let reopened = Runtime::spawn_managed(binary.to_str().unwrap(), Some(catalog))
         .await
         .unwrap();
     assert!(
@@ -585,7 +595,7 @@ async fn installed_codex_agent_configuration() {
     let binary = dir.path().join("isolated-codex");
     std::fs::write(&binary,"#!/usr/bin/env python3\nimport os,sys\nos.environ['CODEX_HOME']=sys.argv[0]+'.home'\nos.makedirs(os.environ['CODEX_HOME'],exist_ok=True)\nos.execvp('codex',['codex',*sys.argv[1:]])\n").unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let codex = Codex::spawn(binary.to_str().unwrap()).await.unwrap();
+    let codex = Runtime::spawn(binary.to_str().unwrap()).await.unwrap();
     let persona = "<persona>Remember the shared board.</persona>";
     let started = codex
         .call(
@@ -597,7 +607,7 @@ async fn installed_codex_agent_configuration() {
     let id = started["thread"]["id"].as_str().unwrap();
     codex.call("thread/inject_items",json!({"threadId":id,"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Context-only test; no inference or response requested."}]}]})).await.unwrap();
     // Use an empty catalogue to exercise import from the actual rollout format.
-    let reader = Codex::spawn(binary.to_str().unwrap()).await.unwrap();
+    let reader = Runtime::spawn(binary.to_str().unwrap()).await.unwrap();
     let imported =
         agentmanager::agent_runtime::session_instructions(&reader, id, &started["thread"]).unwrap();
     assert_eq!(imported, persona);
@@ -701,7 +711,7 @@ async fn session_search_reads_all_folders_without_resuming_or_starting_a_turn() 
         serde_json::to_vec(&saved).unwrap(),
     )
     .unwrap();
-    let codex = Codex::spawn(binary.to_str().unwrap()).await.unwrap();
+    let codex = Runtime::spawn(binary.to_str().unwrap()).await.unwrap();
     let result = worker::dispatch(codex.clone(), "manager/search", json!({"query":"copper"}))
         .await
         .unwrap();
@@ -730,7 +740,7 @@ async fn usage_is_recorded_without_browser_subscribers_and_survives_restart() {
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(binary.with_extension("usage"), "").unwrap();
     let catalog = dir.path().join("sessions.json");
-    let codex = Codex::spawn_managed(binary.to_str().unwrap(), Some(catalog.clone()))
+    let codex = Runtime::spawn_managed(binary.to_str().unwrap(), Some(catalog.clone()))
         .await
         .unwrap();
     let thread = codex
@@ -795,7 +805,7 @@ async fn usage_is_recorded_without_browser_subscribers_and_survives_restart() {
     })
     .await
     .unwrap();
-    let restarted = Codex::spawn_managed(binary.to_str().unwrap(), Some(catalog))
+    let restarted = Runtime::spawn_managed(binary.to_str().unwrap(), Some(catalog))
         .await
         .unwrap();
     let page = worker::dispatch(restarted, "manager/usage", json!({"agentId":agent}))

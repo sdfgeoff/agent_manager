@@ -1,5 +1,5 @@
 //! Worker-local persistent agent/session binding and delivery acceptance journal.
-use crate::{codex::Codex, security};
+use crate::{runtime::Runtime, security};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,6 +13,8 @@ use std::{
 struct LocalAgent {
     id: String,
     thread: String,
+    #[serde(default = "codex_id")]
+    harness: String,
     cwd: String,
     persona: String,
     settings: Value,
@@ -26,6 +28,9 @@ struct LocalAgent {
     recover_after_pause: bool,
     #[serde(default)]
     suspended_goal: Option<crate::goals::Identity>,
+}
+fn codex_id() -> String {
+    "codex".into()
 }
 pub struct AgentRuntime {
     path: Option<PathBuf>,
@@ -96,22 +101,24 @@ impl AgentRuntime {
         security::private_dir(&base)?;
         Ok(base.join(format!("{id}.json")))
     }
-    fn config(&self, a: &LocalAgent) -> Result<Value> {
+    fn config(&self, runtime: &Runtime, a: &LocalAgent) -> Result<Value> {
         let path = self.credential_path(&a.id)?;
         security::private_write(
             &path,
             &serde_json::to_vec(&json!({"host":a.host,"token":a.token,"cwd":a.cwd}))?,
         )?;
-        let mut config = a.settings["config"]
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        let servers = config.entry("mcp_servers".to_owned()).or_insert(json!({}));
-        ensure!(servers.is_object(), "Invalid MCP configuration");
-        servers["agentmanager_board"] = json!({"command":std::env::current_exe()?,"args":["mcp","--credential-file",path],"required":true});
-        Ok(json!(config))
+        runtime.harness().with_board_tools(
+            a.settings["config"].clone(),
+            &std::env::current_exe()?.to_string_lossy(),
+            &[
+                "mcp".into(),
+                "--credential-file".into(),
+                path.to_string_lossy().into_owned(),
+            ],
+        )
     }
-    fn resume_params(&self, a: &LocalAgent) -> Result<Value> {
+
+    fn resume_params(&self, runtime: &Runtime, a: &LocalAgent) -> Result<Value> {
         let mut params = a.settings.clone();
         if !params.is_object() {
             params = json!({});
@@ -119,20 +126,32 @@ impl AgentRuntime {
         params["threadId"] = json!(a.thread);
         params["excludeTurns"] = json!(true);
         params["developerInstructions"] = json!(a.persona);
-        params["config"] = self.config(a)?;
+        params["config"] = self.config(runtime, a)?;
         Ok(params)
     }
-    async fn resume(&self, codex: &Arc<Codex>, a: &LocalAgent) -> Result<Value> {
+    async fn resume(&self, runtime: &Arc<Runtime>, a: &LocalAgent) -> Result<Value> {
+        runtime.validate_reference(&crate::harness::SessionRef {
+            harness: a.harness.clone(),
+            id: a.thread.clone(),
+        })?;
         ensure!(
-            codex.status()["active"][&a.thread].is_null(),
+            runtime.status()["active"][&a.thread].is_null(),
             "Wait for the active turn before changing agent instructions"
         );
         // A loaded thread ignores MCP config overlays in Codex 0.165. Unload the
         // runtime, preserving its rollout/id, then resume with the current config.
-        codex
-            .call("thread/unsubscribe", json!({"threadId":a.thread}))
+        runtime
+            .perform(
+                crate::harness::Operation::UnloadSession,
+                json!({"threadId":a.thread}),
+            )
             .await?;
-        codex.call("thread/resume", self.resume_params(a)?).await
+        runtime
+            .perform(
+                crate::harness::Operation::ResumeSession,
+                self.resume_params(runtime, a)?,
+            )
+            .await
     }
     pub fn started(&self, thread: &str) {
         let id = self
@@ -166,7 +185,7 @@ impl AgentRuntime {
             tracing::error!(%error,"Cannot persist agent completion");
         }
     }
-    pub fn manual_resume(&self, thread: &str, mut p: Value) -> Result<Value> {
+    pub fn manual_resume(&self, runtime: &Runtime, thread: &str, mut p: Value) -> Result<Value> {
         if let Some(a) = self
             .entries
             .lock()
@@ -177,7 +196,7 @@ impl AgentRuntime {
         {
             ensure!(!a.paused, "Agent is paused; resume it from Agents first");
             p["developerInstructions"] = json!(a.persona);
-            p["config"] = self.config(&a)?;
+            p["config"] = self.config(runtime, &a)?;
         }
         Ok(p)
     }
@@ -211,7 +230,7 @@ impl AgentRuntime {
             .values()
             .any(|a| a.thread == thread && a.paused)
     }
-    pub async fn prepare_manual(&self, codex: &Arc<Codex>, thread: &str) -> Result<()> {
+    pub async fn prepare_manual(&self, runtime: &Arc<Runtime>, thread: &str) -> Result<()> {
         let a = self
             .entries
             .lock()
@@ -221,8 +240,8 @@ impl AgentRuntime {
             .cloned();
         if let Some(a) = a {
             ensure!(!a.paused, "Agent is paused; resume it from Agents first");
-            if codex.status()["active"][thread].is_null() {
-                self.resume(codex, &a).await?;
+            if runtime.status()["active"][thread].is_null() {
+                self.resume(runtime, &a).await?;
             }
         }
         Ok(())
@@ -239,20 +258,20 @@ impl AgentRuntime {
         }
         Ok(())
     }
-    async fn synchronize_goal_pause(&self, codex: &Arc<Codex>, a: &LocalAgent) -> Result<()> {
+    async fn synchronize_goal_pause(&self, runtime: &Arc<Runtime>, a: &LocalAgent) -> Result<()> {
         if !a.paused && a.suspended_goal.is_none() {
             return Ok(());
         }
-        let goal = crate::goals::read_optional(codex, &a.thread).await?;
+        let goal = crate::goals::read_optional(runtime, &a.thread).await?;
         if a.paused {
             if let Some(goal) = goal.filter(|g| g["status"] == "active") {
                 // Journal before the remote mutation so a crash cannot lose restoration intent.
                 self.mutate(&a.id, |a| {
                     a.suspended_goal = Some(crate::goals::Identity::from_goal(&goal))
                 })?;
-                codex
-                    .call(
-                        "thread/goal/set",
+                runtime
+                    .perform(
+                        crate::harness::Operation::SetGoal,
                         json!({"threadId":a.thread,"status":"paused","origin":"user"}),
                     )
                     .await?;
@@ -262,18 +281,18 @@ impl AgentRuntime {
                 .as_ref()
                 .is_some_and(|g| g["status"] == "paused" && identity.matches(g))
             {
-                if !codex.status()["active"][&a.thread].is_null() {
+                if !runtime.status()["active"][&a.thread].is_null() {
                     return Ok(());
                 }
                 // Apply the latest persona/MCP before native goal activation can start a turn.
-                self.resume(codex, a).await?;
+                self.resume(runtime, a).await?;
                 self.mutate(&a.id, |a| {
                     a.in_flight = false;
                     a.recover_after_pause = false;
                 })?;
-                codex
-                    .call(
-                        "thread/goal/set",
+                runtime
+                    .perform(
+                        crate::harness::Operation::SetGoal,
                         json!({"threadId":a.thread,"status":"active","origin":"user"}),
                     )
                     .await?;
@@ -282,18 +301,23 @@ impl AgentRuntime {
         }
         Ok(())
     }
-    pub async fn dispatch(&self, codex: &Arc<Codex>, method: &str, p: Value) -> Result<Value> {
+    pub async fn dispatch(&self, runtime: &Arc<Runtime>, method: &str, p: Value) -> Result<Value> {
         let id = p["id"].as_str().context("Agent id required")?.to_owned();
         ensure!(uuid::Uuid::parse_str(&id).is_ok(), "Invalid agent id");
         let _guard = self.gate(&id).lock_owned().await;
         if method == "manager/agent/register" {
+            let capabilities = runtime.harness().capabilities();
+            ensure!(
+                capabilities.persistent_sessions && capabilities.mcp,
+                "Board agents require persistent sessions and MCP support"
+            );
             let saved = self.entries.lock().unwrap().get(&id).cloned();
             if let Some(mut a) = saved {
                 if let Some(token) = p["token"].as_str() {
                     a.token = token.to_owned();
                 }
                 self.save(a.clone())?;
-                self.resume(codex, &a).await?;
+                self.resume(runtime, &a).await?;
                 return Ok(
                     json!({"thread":a.thread,"persona":a.persona,"cwd":a.cwd,"settings":a.settings}),
                 );
@@ -310,20 +334,23 @@ impl AgentRuntime {
             let (thread, cwd, persona) = if let Some(thread) = existing {
                 ensure!(!self.bound(thread), "Session already belongs to an agent");
                 ensure!(
-                    codex.status()["active"][thread].is_null(),
+                    runtime.status()["active"][thread].is_null(),
                     "Wait for the active turn before registering this session"
                 );
-                let data = codex
-                    .call("thread/read", json!({"threadId":thread}))
+                let data = runtime
+                    .perform(
+                        crate::harness::Operation::ReadSession,
+                        json!({"threadId":thread}),
+                    )
                     .await?;
                 let persona = if let Some(s) = p["persona"].as_str() {
                     s.to_owned()
                 } else {
-                    session_instructions(codex, thread, &data["thread"])?
+                    session_instructions(runtime, thread, &data["thread"])?
                 };
-                let resumed = codex
-                    .call(
-                        "thread/resume",
+                let resumed = runtime
+                    .perform(
+                        crate::harness::Operation::ResumeSession,
                         json!({"threadId":thread,"excludeTurns":true}),
                     )
                     .await?;
@@ -366,6 +393,7 @@ impl AgentRuntime {
                 let provisional = LocalAgent {
                     id: id.clone(),
                     thread: String::new(),
+                    harness: runtime.harness().capabilities().id,
                     cwd: cwd.clone(),
                     persona: persona.clone(),
                     settings: settings.clone(),
@@ -377,12 +405,14 @@ impl AgentRuntime {
                     recover_after_pause: false,
                     suspended_goal: None,
                 };
-                params["config"] = self.config(&provisional)?;
-                let result = codex.call("thread/start", params).await?;
+                params["config"] = self.config(runtime, &provisional)?;
+                let result = runtime
+                    .perform(crate::harness::Operation::CreateSession, params)
+                    .await?;
                 (
                     result["thread"]["id"]
                         .as_str()
-                        .context("Codex returned no session id")?
+                        .context("Harness returned no session id")?
                         .to_owned(),
                     cwd,
                     persona,
@@ -391,6 +421,7 @@ impl AgentRuntime {
             let a = LocalAgent {
                 id: id.clone(),
                 thread: thread.clone(),
+                harness: runtime.harness().capabilities().id,
                 cwd: cwd.clone(),
                 persona: persona.clone(),
                 settings: settings.clone(),
@@ -406,20 +437,23 @@ impl AgentRuntime {
             self.save(a.clone())?;
             if existing.is_none() {
                 if let Some(name) = p["name"].as_str() {
-                    codex
-                        .call("thread/name/set", json!({"threadId":thread,"name":name}))
+                    runtime
+                        .perform(
+                            crate::harness::Operation::RenameSession,
+                            json!({"threadId":thread,"name":name}),
+                        )
                         .await?;
                 }
-                codex.call("thread/inject_items",json!({"threadId":thread,"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"This persistent session is registered as a board agent. No response is requested. Use the board MCP tools when notified."}]}]})).await?;
+                runtime.perform(crate::harness::Operation::InjectContext,json!({"threadId":thread,"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"This persistent session is registered as a board agent. No response is requested. Use the board MCP tools when notified."}]}]})).await?;
             }
-            self.resume(codex, &a).await?;
+            self.resume(runtime, &a).await?;
             return Ok(json!({"thread":thread,"persona":persona,"cwd":cwd,"settings":settings}));
         }
         let mut a = self.entries.lock().unwrap().get(&id).cloned().context(
             "Agent is not registered on this worker; its state directory must be preserved",
         )?;
         if method == "manager/agent/configure" {
-            let was_active = !codex.status()["active"][&a.thread].is_null();
+            let was_active = !runtime.status()["active"][&a.thread].is_null();
             a = self.mutate(&id, |a| {
                 if p["paused"] == true && was_active {
                     a.recover_after_pause = true;
@@ -437,7 +471,7 @@ impl AgentRuntime {
             let goal_result = if a.paused {
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(5),
-                    self.synchronize_goal_pause(codex, &a),
+                    self.synchronize_goal_pause(runtime, &a),
                 )
                 .await
                 {
@@ -447,13 +481,16 @@ impl AgentRuntime {
                     )),
                 }
             } else {
-                self.synchronize_goal_pause(codex, &a).await
+                self.synchronize_goal_pause(runtime, &a).await
             };
             if a.paused
-                && let Some(turn) = codex.status()["active"][&a.thread].as_str()
+                && let Some(turn) = runtime.status()["active"][&a.thread].as_str()
             {
-                codex
-                    .call("turn/interrupt", json!({"threadId":a.thread,"turnId":turn}))
+                runtime
+                    .perform(
+                        crate::harness::Operation::InterruptTurn,
+                        json!({"threadId":a.thread,"turnId":turn}),
+                    )
                     .await?;
             }
             goal_result?;
@@ -469,7 +506,7 @@ impl AgentRuntime {
                 .filter(|n| n["id"].as_i64().is_some_and(|id| !a.accepted.contains(&id)))
                 .cloned()
                 .collect::<Vec<_>>();
-            let recovery = a.in_flight && codex.status()["active"][&a.thread].is_null();
+            let recovery = a.in_flight && runtime.status()["active"][&a.thread].is_null();
             if pending.is_empty() && !recovery {
                 return Ok(json!({"accepted":true}));
             }
@@ -491,20 +528,24 @@ impl AgentRuntime {
                     a.recover_after_pause = false;
                 }
             })?;
-            let active = codex.status()["active"][&a.thread]
+            let active = runtime.status()["active"][&a.thread]
                 .as_str()
                 .map(str::to_owned);
             let steered = if let Some(turn) = active {
-                match codex
-                    .call(
-                        "turn/steer",
+                ensure!(
+                    runtime.harness().capabilities().steering,
+                    "Harness cannot steer an active turn; notifications remain queued"
+                );
+                match runtime
+                    .perform(
+                        crate::harness::Operation::SteerTurn,
                         json!({"threadId":a.thread,"expectedTurnId":turn,"input":input}),
                     )
                     .await
                 {
                     Ok(_) => true,
                     Err(error) => {
-                        if !codex.status()["active"][&a.thread].is_null() {
+                        if !runtime.status()["active"][&a.thread].is_null() {
                             return Err(error);
                         }
                         false
@@ -514,9 +555,12 @@ impl AgentRuntime {
                 false
             };
             if !steered {
-                self.resume(codex, &a).await?;
-                codex
-                    .call("turn/start", json!({"threadId":a.thread,"input":input}))
+                self.resume(runtime, &a).await?;
+                runtime
+                    .perform(
+                        crate::harness::Operation::StartTurn,
+                        json!({"threadId":a.thread,"input":input}),
+                    )
                     .await?;
             }
             self.mutate(&id, |a| {
@@ -535,55 +579,12 @@ impl AgentRuntime {
     }
 }
 
-pub fn session_instructions(codex: &Codex, id: &str, thread: &Value) -> Result<String> {
-    if let Some(s) = codex.agents.persona(id) {
+pub fn session_instructions(runtime: &Runtime, id: &str, thread: &Value) -> Result<String> {
+    if let Some(s) = runtime.agents.persona(id) {
         return Ok(s);
     }
-    if let Some(s) = codex.catalog.instructions(id) {
+    if let Some(s) = runtime.catalog.instructions(id) {
         return Ok(s);
     }
-    if let Some(s) = thread["developerInstructions"].as_str() {
-        return Ok(s.into());
-    }
-    // Codex stores custom developer text as separate content blocks in its rollout.
-    // Exclude generated harness blocks; never import base/model/system instructions.
-    if let Some(path) = thread["path"].as_str() {
-        use std::io::{BufRead, BufReader};
-        let file = std::fs::File::open(path)
-            .context("Cannot read the session rollout to import custom instructions")?;
-        let mut found = String::new();
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            let p = &v["payload"];
-            if v["type"] == "response_item"
-                && p["role"] == "developer"
-                && let Some(content) = p["content"].as_array()
-            {
-                let blocks = content
-                    .iter()
-                    .filter_map(|c| c["text"].as_str())
-                    .filter(|s| {
-                        ![
-                            "<skills_instructions>",
-                            "<permissions instructions>",
-                            "<collaboration_mode>",
-                            "<multi_agent_role>",
-                            "<multi_agent_mode>",
-                            "<app_context>",
-                        ]
-                        .iter()
-                        .any(|prefix| s.trim_start().starts_with(prefix))
-                    })
-                    .collect::<Vec<_>>();
-                if !blocks.is_empty() {
-                    found = blocks.join("\n\n");
-                }
-            }
-        }
-        return Ok(found);
-    }
-    Ok(String::new())
+    runtime.harness().import_instructions(thread)
 }

@@ -68,6 +68,7 @@ struct Peer {
     stop: watch::Sender<bool>,
     version: Option<String>,
     capabilities: Vec<String>,
+    harness: Option<crate::harness::Capabilities>,
 }
 struct Pending {
     worker: String,
@@ -469,7 +470,7 @@ async fn workers(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult<J
     Ok(Json(json!(records.into_iter().map(|r|{
         let peer=peers.get(&r.id);
         let version=peer.map(|p|p.version.clone()).unwrap_or(r.version);
-        json!({"id":r.id,"name":r.name,"online":peer.is_some(),"createdAt":r.created_at,"workerVersion":version,"capabilities":peer.map(|p|p.capabilities.clone()).unwrap_or_default()})
+        json!({"id":r.id,"name":r.name,"online":peer.is_some(),"createdAt":r.created_at,"workerVersion":version,"capabilities":peer.map(|p|p.capabilities.clone()).unwrap_or_default(),"harness":peer.and_then(|p|p.harness.clone())})
     }).collect::<Vec<_>>())))
 }
 async fn enrollment(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiResult<Json<Value>> {
@@ -526,12 +527,32 @@ async fn rpc(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     Path(worker): Path<String>,
-    Json(body): Json<Rpc>,
+    Json(mut body): Json<Rpc>,
 ) -> ApiResult<Json<Value>> {
     app.authorize(&headers)?;
     app.csrf(&headers)?;
     if body.method.len() > 100 {
         return Err(rejected(StatusCode::BAD_REQUEST, "Invalid method"));
+    }
+    if body.method == "manager/harness/call" {
+        let request: crate::harness::Request = serde_json::from_value(body.params)
+            .map_err(|e| rejected(StatusCode::BAD_REQUEST, &e.to_string()))?;
+        let harness = app
+            .peers
+            .lock()
+            .unwrap()
+            .get(&worker)
+            .and_then(|p| p.harness.as_ref().map(|h| h.id.clone()))
+            .ok_or_else(|| {
+                rejected(
+                    StatusCode::BAD_REQUEST,
+                    "Worker has not advertised a harness interface",
+                )
+            })?;
+        let (method, params) = crate::harness::compat::request(request, &harness)
+            .map_err(|e| rejected(StatusCode::BAD_REQUEST, &e.to_string()))?;
+        body.method = method.into();
+        body.params = params;
     }
     let mut guard = None;
     if body.method == "thread/resume"
@@ -541,6 +562,7 @@ async fn rpc(
             "approvalPolicy",
             "sandbox",
             "config",
+            "reasoningEffort",
         ]
         .iter()
         .any(|k| body.params.get(k).is_some())
@@ -562,7 +584,13 @@ async fn rpc(
             app.store
                 .board_edit_agent(&a.id, &a.name, &a.persona, a.paused)?;
         }
-        for key in ["model", "approvalPolicy", "sandbox", "config"] {
+        for key in [
+            "model",
+            "approvalPolicy",
+            "sandbox",
+            "config",
+            "reasoningEffort",
+        ] {
             if let Some(v) = body.params.get(key) {
                 a.settings[key] = v.clone();
             }
@@ -737,6 +765,7 @@ async fn worker_socket(app: Arc<App>, id: String, socket: WebSocket) {
                 stop,
                 version: None,
                 capabilities: Vec::new(),
+                harness: None,
             },
         ) {
             let _ = old.stop.send(true);
@@ -767,6 +796,7 @@ async fn worker_socket(app: Arc<App>, id: String, socket: WebSocket) {
                                     if message["method"]=="manager/connected" {
                                         if let Some(peer)=app.peers.lock().unwrap().get_mut(&id) && peer.generation==generation {
                                             peer.capabilities=message["params"]["capabilities"].as_array().map(|a|a.iter().filter_map(Value::as_str).take(32).map(str::to_owned).collect()).unwrap_or_default();
+                                            peer.harness=serde_json::from_value::<crate::harness::Capabilities>(message["params"]["harness"].clone()).ok().filter(|h|h.id.len()<=64 && h.name.len()<=128 && !h.id.is_empty());
                                         }
                                         let version=message["params"]["workerVersion"].as_str().filter(|v|!v.is_empty() && v.len()<=128 && v.bytes().all(|c|c.is_ascii_alphanumeric() || b".+-_".contains(&c)));
                                         if let Some(version)=version {

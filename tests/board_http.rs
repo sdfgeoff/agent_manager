@@ -1011,3 +1011,40 @@ async fn attachment_api_and_mcp_return_metadata_image_text_and_private_downloads
         "Never save outside workspace"
     );
 }
+
+#[tokio::test]
+async fn harness_rpc_preserves_server_agent_settings_and_rejects_wrong_provider() {
+    let mut f = Fixture::new().await;
+    f.start_worker().await;
+    let agent=f.op("create_agent",json!({"handle":"adapter-test","name":"Adapter test","worker":f.worker_id,"cwd":f.dir.path(),"persona":"Original persona","settings":{"sandbox":"read-only"}})).await;
+    let call = |harness: &str| {
+        f.client.post(format!("{}/api/workers/{}/rpc",f.url,f.worker_id))
+        .header("Cookie",&f.cookie).header("Origin",&f.url).header("X-Agentmanager","1")
+        .json(&json!({"method":"manager/harness/call","params":{"operation":"resume_session","session":{"harness":harness,"id":agent["thread"]},"params":{"excludeTurns":true,"developerInstructions":"Updated via portable API","model":"test-model","reasoningEffort":"high","sandbox":"read-only","approvalPolicy":"never"}}})).send()
+    };
+    let rejected = call("different-harness").await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        f.app
+            .store
+            .board_agent(agent["id"].as_str().unwrap())
+            .unwrap()
+            .persona,
+        "Original persona"
+    );
+    let response = call("codex").await.unwrap();
+    let status = response.status();
+    let body = response.json::<Value>().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["thread"]["sessionRef"]["harness"], "codex");
+    let saved = f
+        .app
+        .store
+        .board_agent(agent["id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(saved.persona, "Updated via portable API");
+    assert_eq!(saved.settings["model"], "test-model");
+    assert_eq!(saved.settings["reasoningEffort"], "high");
+    assert!(f.calls().iter().any(|c| c["method"] == "thread/resume"
+        && c["params"]["developerInstructions"] == "Updated via portable API"));
+}

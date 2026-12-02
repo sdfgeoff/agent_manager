@@ -1,3 +1,5 @@
+import { harnessRequest } from "./harness";
+const harnesses = new Map();
 export class ApiError extends Error {
   constructor(message, status, retryAfterSeconds = 0) {
     super(message);
@@ -9,6 +11,7 @@ export const events = new EventTarget();
 let authGeneration = 0;
 export function newAuthScope() {
   authGeneration++;
+  harnesses.clear();
 }
 export function authGuard() {
   const generation = authGeneration;
@@ -40,6 +43,12 @@ export async function api(path, body, method, signal) {
       Number(response.headers.get("Retry-After")) || 0,
     );
   }
+  if (path === "/api/workers" && Array.isArray(result)) {
+    harnesses.clear();
+    for (const worker of result) {
+      if (worker.harness?.id) harnesses.set(worker.id, worker.harness);
+    }
+  }
   return result;
 }
 const reads = new Set([
@@ -61,8 +70,16 @@ export const board = (op, body = {}) =>
     `/api/board/${op}`,
     reads.has(op) ? body : { requestId: crypto.randomUUID(), ...body },
   );
-export const rpc = (worker, method, params = {}) =>
-  api(`/api/workers/${encodeURIComponent(worker)}/rpc`, { method, params });
+export async function rpc(worker, method, params = {}) {
+  const request = harnessRequest(harnesses.get(worker), method, params);
+  const result = await api(
+    `/api/workers/${encodeURIComponent(worker)}/rpc`,
+    request,
+  );
+  if (method === "manager/status" && result.harness?.id)
+    harnesses.set(worker, result.harness);
+  return result;
+}
 export function friendly(error) {
   const text = error?.message || String(error);
   return text.includes("active writer")

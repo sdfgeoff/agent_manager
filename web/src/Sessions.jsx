@@ -16,7 +16,12 @@ import {
 import { api, rpc, href, navigate, events, authGuard } from "./api";
 import { useApp, useDraft } from "./context";
 import { Modal, ErrorMessage, RichText, BusyButton } from "./components";
-import { AgentDialog, FolderPicker, CodexFields, codexParams } from "./Agents";
+import {
+  AgentDialog,
+  FolderPicker,
+  HarnessFields,
+  sessionParams,
+} from "./Agents";
 import {
   historyPage,
   mergeSessionEvents,
@@ -81,6 +86,8 @@ export default function Sessions({ params }) {
   const [summarized, setSummarized] = useState(false);
   const [newer, setNewer] = useState(false);
   const active = status.active?.[threadId];
+  const canSteer =
+    (status.harness || selectedWorker?.harness)?.steering !== false;
   async function list(more = false) {
     if (!worker || !selectedWorker?.online) {
       setThreads([]);
@@ -273,7 +280,8 @@ export default function Sessions({ params }) {
     return () => events.removeEventListener("server", handler);
   }, [worker, threadId, selectedWorker?.online]);
   async function send() {
-    if (sending.current || !text.trim() || !threadId) return;
+    if (sending.current || !text.trim() || !threadId || (active && !canSteer))
+      return;
     sending.current = true;
     setBusy(true);
     setError(null);
@@ -712,7 +720,11 @@ export default function Sessions({ params }) {
                   className={matched(item) ? "search-focus" : ""}
                   key={item.id}
                 >
-                  <SessionItem item={item} searchText={searchText} />
+                  <SessionItem
+                    item={item}
+                    searchText={searchText}
+                    harnessName={selectedWorker?.harness?.name || "Assistant"}
+                  />
                 </div>
               ))}
               {status.requests
@@ -759,10 +771,18 @@ export default function Sessions({ params }) {
                     className="primary"
                     type="submit"
                     busy={busy}
-                    disabled={!selectedWorker?.online || agent?.paused}
+                    disabled={
+                      !selectedWorker?.online ||
+                      agent?.paused ||
+                      (active && !canSteer)
+                    }
                   >
                     <Send size={15} />
-                    {active ? "Steer" : "Send"}
+                    {active
+                      ? canSteer
+                        ? "Steer"
+                        : "Wait for completion"
+                      : "Send"}
                   </BusyButton>
                 </div>
               </div>
@@ -858,7 +878,11 @@ function PagedToolOutput({ text, searchText = "" }) {
     </>
   );
 }
-const SessionItem = React.memo(function SessionItem({ item, searchText }) {
+const SessionItem = React.memo(function SessionItem({
+  item,
+  searchText,
+  harnessName,
+}) {
   const [open, setOpen] = useState(false);
   if (["userMessage", "agentMessage"].includes(item.type)) {
     const text =
@@ -870,7 +894,7 @@ const SessionItem = React.memo(function SessionItem({ item, searchText }) {
         className={`chat-message ${item.type === "userMessage" ? "user" : "assistant"}`}
       >
         <div className="message-label">
-          {item.type === "userMessage" ? "You" : "Codex"}
+          {item.type === "userMessage" ? "You" : harnessName}
         </div>
         <RichText text={text} />
       </article>
@@ -1024,6 +1048,7 @@ function Request({ request, worker, onAnswered }) {
   );
 }
 function SessionDialog({ worker, existing, onClose, onSaved }) {
+  const app = useApp();
   const [name, setName] = useState(existing?.thread?.name || "");
   const [cwd, setCwd] = useState(existing?.thread?.cwd || "~");
   const [instructions, setInstructions] = useState(
@@ -1059,7 +1084,10 @@ function SessionDialog({ worker, existing, onClose, onSaved }) {
           if (busy) return;
           setBusy(true);
           try {
-            const settings = codexParams(config);
+            const settings = sessionParams(
+              config,
+              app.workers.find((w) => w.id === worker)?.harness,
+            );
             let result;
             if (existing) {
               result = await rpc(worker, "thread/resume", {
@@ -1110,7 +1138,12 @@ function SessionDialog({ worker, existing, onClose, onSaved }) {
             <FolderPicker worker={worker} value={cwd} onChange={setCwd} />
           )}
         </label>
-        <CodexFields config={config} setConfig={setConfig} models={models} />
+        <HarnessFields
+          config={config}
+          setConfig={setConfig}
+          models={models}
+          harness={app.workers.find((w) => w.id === worker)?.harness}
+        />
         <label>
           Persona / custom session instructions
           <textarea

@@ -1,9 +1,9 @@
 //! Board search and a private worker-local full-text session index.
-use crate::{board::Actor, codex::Codex};
+use crate::{board::Actor, runtime::Runtime};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
-use std::{collections::HashSet, io::BufRead, path::Path, sync::Arc};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
 pub fn board_search(tx: &Transaction<'_>, actor: &Actor, p: &Value) -> Result<Value> {
     let q = p["query"].as_str().unwrap_or("").trim();
@@ -73,7 +73,16 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages USING fts5(thread UNINDEXED,role UNI
             incomplete: false,
         })
     }
+    #[cfg(test)]
     fn record(&mut self, t: &Value, fallback: Option<&Value>) -> Result<bool> {
+        self.record_with(t, fallback, &crate::harness::codex::read_messages)
+    }
+    fn record_with(
+        &mut self,
+        t: &Value,
+        fallback: Option<&Value>,
+        read: &dyn Fn(&Path) -> Result<Vec<Value>>,
+    ) -> Result<bool> {
         let id = t["id"].as_str().context("Session id missing")?;
         let title = t["name"]
             .as_str()
@@ -108,17 +117,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages USING fts5(thread UNINDEXED,role UNI
         let mut messages = Vec::new();
         let mut readable = false;
         if let Some(path) = path
-            && let Ok(file) = std::fs::File::open(path)
+            && let Ok(items) = read(path)
         {
             readable = true;
-            for line in std::io::BufReader::new(file).lines() {
-                let line = line?;
-                let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                if v["type"] == "response_item" && v["payload"]["type"] == "message" {
-                    collect_message(&v["payload"], &mut messages);
-                }
+            for item in items {
+                collect_message(&item, &mut messages);
             }
         } else if let Some(thread) = fallback {
             readable = true;
@@ -192,16 +195,16 @@ fn collect_message(item: &Value, out: &mut Vec<(String, String)>) {
         out.push((role.into(), text));
     }
 }
-pub async fn sessions(codex: Arc<Codex>, p: Value) -> Result<Value> {
+pub async fn sessions(runtime: Arc<Runtime>, p: Value) -> Result<Value> {
     // Validate before any discovery or disk work.
     let query = p["query"].as_str().unwrap_or("").trim();
     ensure!(
         (2..=200).contains(&query.chars().count()),
         "Search needs 2–200 characters"
     );
-    let _gate = codex.search_gate.lock().await;
+    let _gate = runtime.search_gate.lock().await;
     let refresh = p["offset"].as_u64().unwrap_or(0) == 0
-        && codex
+        && runtime
             .search
             .lock()
             .unwrap()
@@ -216,7 +219,7 @@ pub async fn sessions(codex: Arc<Codex>, p: Value) -> Result<Value> {
         for archived in [false, true] {
             let mut cursor = Value::Null;
             for page in 0..1000 {
-                let result = codex
+                let result = runtime
                     .list_sessions(json!({"limit":100,"cursor":cursor,"archived":archived}))
                     .await?;
                 for t in result["data"].as_array().context("Invalid session list")? {
@@ -240,10 +243,14 @@ pub async fn sessions(codex: Arc<Codex>, p: Value) -> Result<Value> {
                 incomplete = true;
                 break;
             }
-            let index = codex.search.clone();
+            let index = runtime.search.clone();
             let metadata = t.clone();
+            let backend = runtime.harness();
             let indexed = match tokio::task::spawn_blocking(move || {
-                index.lock().unwrap().record(&metadata, None)
+                index
+                    .lock()
+                    .unwrap()
+                    .record_with(&metadata, None, &|path| backend.local_messages(path))
             })
             .await?
             {
@@ -258,7 +265,7 @@ pub async fn sessions(codex: Arc<Codex>, p: Value) -> Result<Value> {
                 let mut cursor = Value::Null;
                 let outcome=async {
                     loop {
-                        let page=codex.call("thread/turns/list",json!({"threadId":t["id"],"cursor":cursor,"itemsView":"full","sortDirection":"desc","limit":100})).await?;
+                        let page=runtime.perform(crate::harness::Operation::ReadTurns,json!({"threadId":t["id"],"cursor":cursor,"itemsView":"full","sortDirection":"desc","limit":100})).await?;
                         turns.extend(page["data"].as_array().context("Invalid session history")?.iter().cloned());
                         cursor=page["nextCursor"].clone();
                         if cursor.is_null(){break;}
@@ -266,13 +273,14 @@ pub async fn sessions(codex: Arc<Codex>, p: Value) -> Result<Value> {
                     Ok::<_,anyhow::Error>(())
                 }.await;
                 if outcome.is_ok() {
-                    let index = codex.search.clone();
+                    let index = runtime.search.clone();
                     let metadata = t.clone();
                     let indexed = tokio::task::spawn_blocking(move || {
-                        index
-                            .lock()
-                            .unwrap()
-                            .record(&metadata, Some(&json!({"turns":turns})))
+                        index.lock().unwrap().record_with(
+                            &metadata,
+                            Some(&json!({"turns":turns})),
+                            &|_| anyhow::bail!("No local history"),
+                        )
                     })
                     .await?;
                     if indexed.is_err() {
@@ -283,7 +291,7 @@ pub async fn sessions(codex: Arc<Codex>, p: Value) -> Result<Value> {
                 }
             }
         }
-        let mut index = codex.search.lock().unwrap();
+        let mut index = runtime.search.lock().unwrap();
         if !incomplete {
             let old = index
                 .db
@@ -305,7 +313,7 @@ pub async fn sessions(codex: Arc<Codex>, p: Value) -> Result<Value> {
         index.unavailable = unavailable;
         index.incomplete = incomplete;
     }
-    let index = codex.search.lock().unwrap();
+    let index = runtime.search.lock().unwrap();
     let mut result = index.query(&p)?;
     result["unavailable"] = json!(index.unavailable);
     result["incomplete"] = json!(index.incomplete);
