@@ -759,7 +759,7 @@ pre {
   gap: 10px;
   margin-top: 14px;
 }
-.attachments > a {
+.attachment-card {
   display: block;
   max-width: 100%;
   border: 1px solid var(--border);
@@ -767,6 +767,20 @@ pre {
   text-decoration: none;
   overflow: hidden;
   background: #111c14;
+}
+.attachment-card > a {
+  display: block;
+  text-decoration: none;
+}
+.attachment-card > button {
+  margin: 8px 10px 0;
+}
+.model-canvas {
+  display: block;
+  width: 100%;
+  height: min(52vh, 440px);
+  touch-action: none;
+  border-radius: 5px;
 }
 .attachments img {
   display: block;

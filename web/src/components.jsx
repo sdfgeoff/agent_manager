@@ -5,6 +5,7 @@ import { X, Paperclip, Send, Check } from "lucide-react";
 import { board, friendly, authGuard } from "./api";
 import { useApp, useDraft } from "./context";
 import { presenceLabels } from "./presence";
+import { attachmentUrl, modelFormat } from "./modelAttachment";
 export function ErrorMessage({ error }) {
   return error ? (
     <p className="error" role="alert">
@@ -265,32 +266,87 @@ export function RichText({ text = "" }) {
     </div>
   );
 }
+function ModelPreview({ selection, onClose }) {
+  const canvas = useRef(null);
+  const [status, setStatus] = useState("Loading model…");
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    async function load() {
+      try {
+        const { showModel } = await import("./modelViewer");
+        controller.signal.throwIfAborted();
+        await showModel(
+          canvas.current,
+          selection.file,
+          selection.files,
+          controller.signal,
+        );
+        if (!controller.signal.aborted) setStatus("");
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setFailed(true);
+          setStatus(`Preview unavailable. ${error.message}`);
+        }
+      }
+    }
+    load();
+    return () => controller.abort();
+  }, [selection]);
+  return (
+    <Modal wide title={selection.file.name} onClose={onClose}>
+      {status && <p role="status">{status}</p>}
+      {!failed && (
+        <canvas
+          className="model-canvas"
+          ref={canvas}
+          aria-label={`3D view of ${selection.file.name}`}
+        />
+      )}
+      {!status && <p>Drag to rotate. Scroll or pinch to zoom.</p>}
+      <a href={attachmentUrl(selection.file)} download={selection.file.name}>
+        Download original
+      </a>
+    </Modal>
+  );
+}
+
 export function Attachments({ files = [] }) {
+  const [selection, setSelection] = useState(null);
   return (
     <div className="attachments">
-      {files.map((file) => (
-        <a
-          key={file.id}
-          href={`/api/attachments/${encodeURIComponent(file.id)}`}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          {["image/png", "image/jpeg", "image/gif", "image/webp"].includes(
-            file.mime,
-          ) && (
-            <img
-              src={`/api/attachments/${encodeURIComponent(file.id)}`}
-              alt={file.name}
-              loading="lazy"
-            />
-          )}
-          <span>
-            <Paperclip size={13} />
-            {file.name}
-            <small>{Math.ceil(file.size / 1024)} KB</small>
-          </span>
-        </a>
-      ))}
+      {files.map((file) => {
+        const url = attachmentUrl(file);
+        return (
+          <div className="attachment-card" key={file.id}>
+            {modelFormat(file) && (
+              <button
+                type="button"
+                onClick={() => setSelection({ file, files })}
+                aria-label={`Preview 3D model ${file.name}`}
+              >
+                Preview 3D model
+              </button>
+            )}
+            <a href={url} target="_blank" rel="noopener noreferrer">
+              {["image/png", "image/jpeg", "image/gif", "image/webp"].includes(
+                file.mime,
+              ) && <img src={url} alt={file.name} loading="lazy" />}
+              <span>
+                <Paperclip size={13} />
+                {file.name}
+                <small>{Math.ceil(file.size / 1024)} KB</small>
+              </span>
+            </a>
+          </div>
+        );
+      })}
+      {selection && (
+        <ModelPreview
+          selection={selection}
+          onClose={() => setSelection(null)}
+        />
+      )}
     </div>
   );
 }
