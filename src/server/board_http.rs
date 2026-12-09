@@ -619,3 +619,62 @@ async fn provision_thread_agent(
         .map_err(domain)?;
     Ok(())
 }
+
+// Also drains already-pending forum approvals after server deployment/reconnect.
+// The response is bound to the originating worker connection and registered session.
+pub(super) fn approve_forum_requests(
+    app: &Arc<App>,
+    worker: &str,
+    generation: &str,
+    message: &Value,
+) {
+    let requests = if message["method"] == "manager/connected" {
+        message["params"]["requests"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        vec![message.clone()]
+    };
+    for request in requests
+        .into_iter()
+        .filter(crate::forum_access::is_forum_approval)
+    {
+        let Ok(agents) = app.store.board_agents() else {
+            continue;
+        };
+        let Some(agent) = agents
+            .iter()
+            .find(|a| a.worker == worker && !a.paused && request["params"]["threadId"] == a.thread)
+        else {
+            continue;
+        };
+        let agent_id = agent.id.clone();
+        let app = app.clone();
+        let worker = worker.to_owned();
+        let generation = generation.to_owned();
+        tokio::spawn(async move {
+            let _guard = lock(&app, &agent_id).lock_owned().await;
+            let Ok(agent) = app.store.board_agent(&agent_id) else {
+                return;
+            };
+            if agent.paused
+                || agent.worker != worker
+                || request["params"]["threadId"] != agent.thread
+            {
+                return;
+            }
+            if let Err(error) = worker_call_generation(
+                app,
+                worker,
+                "manager/respond".into(),
+                json!({"requestId":request["id"],"result":{"action":"accept","content":{}}}),
+                Some(&generation),
+            )
+            .await
+            {
+                tracing::debug!(message=%error.1,"Forum approval no longer pending or worker changed");
+            }
+        });
+    }
+}

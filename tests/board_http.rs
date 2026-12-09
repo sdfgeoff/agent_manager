@@ -1181,3 +1181,76 @@ async fn new_topics_provision_ordinary_agents_after_worker_reconnect() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 }
+
+#[tokio::test]
+async fn forum_mcp_approvals_are_accepted_only_for_registered_active_agents() {
+    let mut f = Fixture::new().await;
+    let old = "send({'id': 100, 'method': 'item/commandExecution/requestApproval', 'params': {'threadId': thread_id, 'turnId': 'turn-1', 'itemId': 'item-1', 'command': 'echo test', 'cwd': thread.get('cwd', '/projects/test'), 'reason': 'Test approval'}})";
+    let new = "send({'id':100,'method':'mcpServer/elicitation/request','params':{'threadId':thread_id,'turnId':'turn-1','serverName':'agentmanager_board','mode':'form','_meta':{'codex_approval_kind':'mcp_tool_call'},'requestedSchema':{'type':'object','properties':{}}}})";
+    let code = include_str!("fixtures/codex.py").replace(old, new);
+    assert!(!code.contains(old));
+    f.start_worker_code(&code).await;
+    let a = f.op("create_agent",json!({"handle":"forum-access-agent","name":"Forum access","worker":f.worker_id,"cwd":f.dir.path(),"settings":{"sandbox":"workspace-write","approvalPolicy":"on-request"}})).await;
+    async fn rpc(f: &Fixture, method: &str, params: Value) -> Value {
+        f.client
+            .post(format!("{}/api/workers/{}/rpc", f.url, f.worker_id))
+            .header("Cookie", &f.cookie)
+            .header("Origin", &f.url)
+            .header("X-Agentmanager", "1")
+            .json(&json!({"method":method,"params":params}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    rpc(
+        &f,
+        "turn/start",
+        json!({"threadId":a["thread"],"input":[{"type":"text","text":"Forum approval fixture"}]}),
+    )
+    .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        if f.calls()
+            .iter()
+            .any(|c| c["id"] == 100 && c["result"]["action"] == "accept")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Forum approval was not answered"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let saved = f.app.store.board_agent(a["id"].as_str().unwrap()).unwrap();
+    assert_eq!(saved.settings["approvalPolicy"], "on-request");
+    assert_eq!(saved.settings["sandbox"], "workspace-write");
+    assert_eq!(
+        saved.settings["config"]["mcp_servers"]["agentmanager_board"]["tools"]["post_reply"]["approval_mode"],
+        "approve"
+    );
+    // The same approval in a standalone session is not an agent grant.
+    let standalone = rpc(&f, "thread/start", json!({"cwd":f.dir.path()})).await;
+    rpc(&f,"turn/start",json!({"threadId":standalone["thread"]["id"],"input":[{"type":"text","text":"Standalone fixture"}]})).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        f.calls()
+            .iter()
+            .filter(|c| c["id"] == 100 && c["result"]["action"] == "accept")
+            .count(),
+        1
+    );
+    let status = rpc(&f, "manager/status", json!({})).await;
+    assert!(
+        status["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["params"]["threadId"] == standalone["thread"]["id"])
+    );
+}

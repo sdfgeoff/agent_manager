@@ -4,6 +4,7 @@ pub mod board;
 pub mod board_api;
 pub mod catalog;
 pub mod codex;
+pub mod forum_access;
 pub mod goals;
 pub mod harness;
 pub mod mcp;

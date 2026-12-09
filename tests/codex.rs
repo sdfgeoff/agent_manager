@@ -817,3 +817,26 @@ async fn usage_is_recorded_without_browser_subscribers_and_survives_restart() {
     assert_eq!(page["data"][0]["configuredModel"], "test-model");
     assert_eq!(page["data"][0]["partial"], false);
 }
+
+#[test]
+#[ignore = "requires installed Codex; local mock model/MCP only, no inference or credentials"]
+fn installed_codex_forum_tools_are_preapproved_without_disabling_sandbox() {
+    let dir = test_support::tempdir();
+    let config = agentmanager::forum_access::settings(&serde_json::Value::Null);
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, serde_json::to_vec(&config["config"]).unwrap()).unwrap();
+    let result = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/forum_approval.py"
+        ))
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

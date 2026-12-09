@@ -615,6 +615,45 @@ async fn worker_call(
     method: String,
     params: Value,
 ) -> ApiResult<Value> {
+    worker_call_generation(app, worker, method, params, None).await
+}
+async fn worker_call_generation(
+    app: Arc<App>,
+    worker: String,
+    method: String,
+    mut params: Value,
+    generation: Option<&str>,
+) -> ApiResult<Value> {
+    let codex = app
+        .peers
+        .lock()
+        .unwrap()
+        .get(&worker)
+        .is_some_and(|p| p.harness.as_ref().is_none_or(|h| h.id == "codex"));
+    if codex
+        && matches!(
+            method.as_str(),
+            "manager/agent/register" | "manager/agent/configure"
+        )
+    {
+        let saved = params["id"]
+            .as_str()
+            .and_then(|id| app.store.board_agent(id).ok());
+        let base = if params["settings"].is_object() {
+            &params["settings"]
+        } else if let Some(agent) = &saved {
+            &agent.settings
+        } else {
+            &Value::Null
+        };
+        let settings = crate::forum_access::settings(base);
+        if let Some(agent) = saved
+            && agent.settings != settings
+        {
+            app.store.board_agent_settings(&agent.id, &settings)?;
+        }
+        params["settings"] = settings;
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
     {
@@ -622,6 +661,12 @@ async fn worker_call(
         let peer = peers
             .get(&worker)
             .ok_or_else(|| rejected(StatusCode::SERVICE_UNAVAILABLE, "Worker is offline"))?;
+        if generation.is_some_and(|expected| peer.generation != expected) {
+            return Err(rejected(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Worker connection changed",
+            ));
+        }
         let mut pending = app.pending.lock().unwrap();
         if pending.len() >= 256 {
             return Err(rejected(
@@ -811,6 +856,7 @@ async fn worker_socket(app: Arc<App>, id: String, socket: WebSocket) {
                                     // A replaced socket must not overwrite the new connection's presence.
                                     let peers=app.peers.lock().unwrap();
                                     if peers.get(&id).is_some_and(|p|p.generation==generation) {
+                                        board_http::approve_forum_requests(&app, &id, &generation, &message);
                                         app.emit(json!({"type":"codex","worker":id,"message":message}));
                                     }
                                 }
@@ -839,4 +885,81 @@ async fn worker_socket(app: Arc<App>, id: String, socket: WebSocket) {
         .retain(|_, p| p.generation != generation);
     app.emit(json!({"type":"workers_changed"}));
     tracing::info!(worker=%id,"worker disconnected");
+}
+
+#[cfg(test)]
+mod forum_approval_tests {
+    use super::*;
+    #[tokio::test]
+    async fn reconnect_drains_existing_forum_approval_and_rejects_stale_connection() {
+        let dir = crate::test_support::tempdir();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .set_password(&security::hash_password("approval fixture password").unwrap())
+            .unwrap();
+        let key = store.enrollment().unwrap();
+        let (worker, _) = store.enroll(&key, "fixture").unwrap();
+        let agent = crate::board::Agent {
+            id: uuid::Uuid::new_v4().to_string(),
+            handle: "approval-agent".into(),
+            name: "Approval".into(),
+            worker: worker.clone(),
+            thread: "saved-session".into(),
+            persona: String::new(),
+            settings: json!({}),
+            paused: false,
+            error: None,
+        };
+        store.board_add_agent(&agent, "fixture-only-token").unwrap();
+        let app = App::new(store, "http://127.0.0.1:1").unwrap();
+        let (sender, mut receiver) = mpsc::channel(8);
+        let (stop, _) = watch::channel(false);
+        app.peers.lock().unwrap().insert(
+            worker.clone(),
+            Peer {
+                generation: "current".into(),
+                sender,
+                stop,
+                version: None,
+                capabilities: vec![],
+                harness: None,
+            },
+        );
+        let approval = json!({"id":13,"method":"mcpServer/elicitation/request","params":{"threadId":agent.thread,"serverName":"agentmanager_board","mode":"form","_meta":{"codex_approval_kind":"mcp_tool_call"},"requestedSchema":{"type":"object","properties":{}}}});
+        board_http::approve_forum_requests(
+            &app,
+            &worker,
+            "current",
+            &json!({"method":"manager/connected","params":{"requests":[approval]}}),
+        );
+        let wire = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Wire::Request { id, method, params } = wire else {
+            panic!("Expected approval response")
+        };
+        assert_eq!(method, "manager/respond");
+        assert_eq!(
+            params,
+            json!({"requestId":13,"result":{"action":"accept","content":{}}})
+        );
+        let pending = app.pending.lock().unwrap().remove(&id).unwrap();
+        assert_eq!(pending.generation, "current");
+        let _ = pending.sender.send(Wire::Response {
+            id,
+            result: Some(json!({})),
+            error: None,
+        });
+        let result = worker_call_generation(
+            app.clone(),
+            worker,
+            "manager/respond".into(),
+            json!({"requestId":13,"result":{"action":"accept"}}),
+            Some("replaced"),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(receiver.try_recv().is_err());
+    }
 }
