@@ -267,6 +267,8 @@ export function RichText({ text = "" }) {
   );
 }
 function ModelPreview({ selection, onClose }) {
+  const [player, setPlayer] = useState(null);
+  const [playback, setPlayback] = useState(null);
   const canvas = useRef(null);
   const [status, setStatus] = useState("Loading model…");
   const [failed, setFailed] = useState(false);
@@ -276,13 +278,17 @@ function ModelPreview({ selection, onClose }) {
       try {
         const { showModel } = await import("./modelViewer");
         controller.signal.throwIfAborted();
-        await showModel(
+        const animation = await showModel(
           canvas.current,
           selection.file,
           selection.files,
           controller.signal,
+          setPlayback,
         );
-        if (!controller.signal.aborted) setStatus("");
+        if (!controller.signal.aborted) {
+          setPlayer(animation);
+          setStatus("");
+        }
       } catch (error) {
         if (!controller.signal.aborted) {
           setFailed(true);
@@ -302,6 +308,57 @@ function ModelPreview({ selection, onClose }) {
           ref={canvas}
           aria-label={`3D view of ${selection.file.name}`}
         />
+      )}
+      {player && playback && (
+        <div className="model-playback">
+          {player.clips.length > 1 && (
+            <label>
+              Animation{" "}
+              <select
+                value={playback.index}
+                onChange={(e) => player.select(Number(e.target.value))}
+              >
+                {player.clips.map((clip, i) => (
+                  <option key={i} value={i}>
+                    {clip.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <button
+            type="button"
+            onClick={playback.playing ? player.pause : player.play}
+          >
+            {playback.playing ? "Pause" : "Play"}
+          </button>
+          <input
+            aria-label="Animation timeline"
+            type="range"
+            min="0"
+            max={player.clips[playback.index].duration}
+            step="any"
+            value={playback.time}
+            onChange={(e) => player.seek(Number(e.target.value))}
+          />
+          <span>
+            {playback.time.toFixed(1)} /{" "}
+            {player.clips[playback.index].duration.toFixed(1)} s
+          </span>
+          <label>
+            Speed{" "}
+            <select
+              defaultValue="1"
+              onChange={(e) => player.setSpeed(Number(e.target.value))}
+            >
+              {[0.25, 0.5, 1, 2].map((speed) => (
+                <option key={speed} value={speed}>
+                  {speed}×
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
       )}
       {!status && <p>Drag to rotate. Scroll or pinch to zoom.</p>}
       <a href={attachmentUrl(selection.file)} download={selection.file.name}>

@@ -5,6 +5,8 @@ import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { attachmentUrl, companionUrl, modelFormat } from "./modelAttachment";
 
+import { modelAnimation } from "./modelAnimation";
+
 function disposeModel(root) {
   const resources = new Set();
   root.traverse((object) => {
@@ -23,7 +25,7 @@ function disposeModel(root) {
   }
 }
 
-export async function showModel(canvas, file, files, signal) {
+export async function showModel(canvas, file, files, signal, notify) {
   const response = await fetch(attachmentUrl(file), { signal });
   if (!response.ok) throw new Error("Could not download the attachment.");
   const bytes = await response.arrayBuffer();
@@ -45,8 +47,15 @@ export async function showModel(canvas, file, files, signal) {
     resourceError ??= new Error("Could not load a model resource.");
   };
 
-  let renderer, controls, observer, environment, model;
+  let renderer, controls, observer, environment, model, animation, visibility;
+  let clips = [];
+  const onVisibility = () => {
+    if (document.hidden) animation?.pause();
+  };
   const cleanup = () => {
+    document.removeEventListener("visibilitychange", onVisibility);
+    visibility?.disconnect();
+    animation?.dispose();
     manager.abort();
     observer?.disconnect();
     controls?.dispose();
@@ -67,7 +76,11 @@ export async function showModel(canvas, file, files, signal) {
         }),
       );
     } else {
-      model = (await new GLTFLoader(manager).parseAsync(bytes, "")).scene;
+      const gltf = await new GLTFLoader(manager).parseAsync(bytes, "");
+      model = gltf.scene;
+      clips = gltf.animations.filter(
+        (clip) => Number.isFinite(clip.duration) && clip.duration > 0,
+      );
     }
     if (signal.aborted) {
       disposeModel(model);
@@ -126,6 +139,15 @@ export async function showModel(canvas, file, files, signal) {
     observer = new ResizeObserver(resize);
     observer.observe(canvas);
     resize();
+    if (clips.length) {
+      animation = modelAnimation(model, clips, render, notify);
+      document.addEventListener("visibilitychange", onVisibility);
+      visibility = new IntersectionObserver(([entry]) => {
+        if (!entry.isIntersecting) animation.pause();
+      });
+      visibility.observe(canvas);
+    }
+    return animation;
   } catch (error) {
     signal.removeEventListener("abort", cleanup);
     if (!signal.aborted) cleanup();

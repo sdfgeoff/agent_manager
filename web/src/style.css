@@ -2121,3 +2121,15 @@ mark {
 .goal-panel p {
   margin-bottom: 6px;
 }
+.model-playback {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-top: 0.6rem;
+  font-variant-numeric: tabular-nums;
+}
+.model-playback input[type="range"] {
+  width: auto;
+  flex: 1 1 8rem;
+}
