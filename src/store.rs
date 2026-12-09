@@ -49,6 +49,7 @@ impl Store {
         tx.execute("DELETE FROM settings WHERE key='password'", [])?;
         tx.commit()?;
         crate::board::migrate(&db)?;
+        crate::thread_agents::migrate(&db)?;
         crate::push::migrate(&db)?;
         crate::reminders::migrate(&db)?;
         Ok(Self(Mutex::new(db), dir.to_path_buf()))

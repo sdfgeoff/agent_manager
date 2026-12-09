@@ -127,6 +127,7 @@ fn topic(db: &Connection, id: i64) -> Result<Value> {
         )
         .optional()?
         .unwrap_or_else(|| json!({"author":value["author"],"createdAt":value["createdAt"]}));
+    value["threadAgent"] = crate::thread_agents::state(db, id)?.map_or(Value::Null, |v| v);
     Ok(value)
 }
 fn subscribe(tx: &Transaction<'_>, actor: &str, kind: &str, target: i64, yes: bool) -> Result<()> {
@@ -668,6 +669,7 @@ impl Store {
                 ensure!(title.len() <= 500, "Title is too long");
                 tx.execute("INSERT INTO board_topics(channel,title,body,author,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",params![channel,title,body,actor.id,now()])?;
                 let id = tx.last_insert_rowid();
+                crate::thread_agents::reserve(&tx, actor, id, p)?;
                 attach(&tx, &actor.id, id, None, p)?;
                 publish(&tx, actor, id, "created", body, None)?;
                 topic(&tx, id)?
@@ -725,6 +727,14 @@ impl Store {
                     subscribe(&tx, a, "topic", id, true)?;
                 }
                 tx.execute("UPDATE board_topics SET title=?1,status=?2,assignee=?3,updated_at=?4 WHERE id=?5",params![title,status,assignee,now(),id])?;
+                if title != old["title"].as_str().unwrap() {
+                    tx.execute("UPDATE board_actors SET name=?1 WHERE id=(SELECT id FROM board_thread_agents WHERE topic=?2)", params![crate::thread_agents::display_name(title),id])?;
+                }
+                if status != old["status"].as_str().unwrap()
+                    && (status == "archived" || old["status"] == "archived")
+                {
+                    tx.execute("UPDATE board_agents SET paused=?1 WHERE id=(SELECT id FROM board_thread_agents WHERE topic=?2)", params![status == "archived",id])?;
+                }
                 publish(&tx, actor, id, "updated", "", None)?;
                 topic(&tx, id)?
             }

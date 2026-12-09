@@ -185,6 +185,7 @@ impl Fixture {
             "--name",
             "board-test-worker",
         ])
+        .env("HOME", self.dir.path())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
         if let Some(key) = key {
@@ -221,6 +222,18 @@ impl Fixture {
             );
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
+    }
+    fn calls_for(&self, thread: &Value) -> Vec<Value> {
+        self.calls()
+            .into_iter()
+            .filter(|c| {
+                if c["method"] == "thread/start" {
+                    c["params"]["cwd"] == self.dir.path().to_string_lossy().as_ref()
+                } else {
+                    c["params"]["threadId"].is_null() || &c["params"]["threadId"] == thread
+                }
+            })
+            .collect()
     }
     fn calls(&self) -> Vec<Value> {
         std::fs::read_to_string(self.dir.path().join("codex-test.calls.jsonl"))
@@ -412,7 +425,11 @@ async fn offline_notifications_batch_steer_pause_and_explicit_publication_work_e
     )
     .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(f.calls().iter().all(|c| c["method"] != "turn/start"));
+    assert!(
+        f.calls_for(&a["thread"])
+            .iter()
+            .all(|c| c["method"] != "turn/start")
+    );
     assert_eq!(f.app.store.board_pending(id).unwrap().len(), 2);
     f.op("update_agent", json!({"id":id,"paused":false})).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(7);
@@ -421,7 +438,7 @@ async fn offline_notifications_batch_steer_pause_and_explicit_publication_work_e
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let starts = f
-        .calls()
+        .calls_for(&a["thread"])
         .into_iter()
         .filter(|c| c["method"] == "turn/start")
         .collect::<Vec<_>>();
@@ -435,7 +452,11 @@ async fn offline_notifications_batch_steer_pause_and_explicit_publication_work_e
     )
     .await;
     let deadline = std::time::Instant::now() + Duration::from_secs(7);
-    while !f.calls().iter().any(|c| c["method"] == "turn/steer") {
+    while !f
+        .calls_for(&a["thread"])
+        .iter()
+        .any(|c| c["method"] == "turn/steer")
+    {
         assert!(std::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -454,7 +475,7 @@ async fn offline_notifications_batch_steer_pause_and_explicit_publication_work_e
     f.start_worker().await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
-        f.calls()
+        f.calls_for(&a["thread"])
             .iter()
             .filter(|c| c["method"] == "thread/start")
             .count(),
@@ -1047,4 +1068,116 @@ async fn harness_rpc_preserves_server_agent_settings_and_rejects_wrong_provider(
     assert_eq!(saved.settings["reasoningEffort"], "high");
     assert!(f.calls().iter().any(|c| c["method"] == "thread/resume"
         && c["params"]["developerInstructions"] == "Updated via portable API"));
+}
+
+#[tokio::test]
+async fn new_topics_provision_ordinary_agents_after_worker_reconnect() {
+    let mut f = Fixture::new().await;
+    f.start_worker().await;
+    f.op("set_thread_agent_defaults", json!({"instructions":"Shared forum instructions A", "worker": f.worker_id, "model":"fixture-model"})).await;
+    // Disconnect only this fixture worker. Topic creation must still commit.
+    let mut worker = f.worker.take().unwrap();
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    let input = json!({"channel":1,"title":"Thread agent task","body":"Opening request", "worker":f.worker_id,"requestId":"thread-create-once"});
+    let topic = f.op("create_topic", input.clone()).await;
+    assert_eq!(f.op("create_topic", input).await["id"], topic["id"]);
+    let topic_id = topic["id"].as_i64().unwrap();
+    let agent_id = topic["threadAgent"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(topic["threadAgent"]["ready"], false);
+    f.op(
+        "post_reply",
+        json!({"topic":topic_id,"body":"Reply while worker is offline"}),
+    )
+    .await;
+    f.op(
+        "set_thread_agent_defaults",
+        json!({"instructions":"Shared forum instructions B","worker":f.worker_id,"model":null}),
+    )
+    .await;
+    // Fail after the worker has saved its native session binding. Retry must
+    // reauthorize MCP and resume that binding rather than allocate a second one.
+    std::fs::write(f.dir.path().join("codex-test.mcp-check"), "").unwrap();
+    std::fs::write(f.dir.path().join("codex-test.fail-resume-once"), "").unwrap();
+    f.start_worker().await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let topic = f.op("read_topic", json!({"topic":topic_id,"page":0})).await;
+        if topic["threadAgent"]["ready"] == true {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Agent never registered: {topic}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let agents = f.app.store.board_agents().unwrap();
+    assert_eq!(
+        f.calls()
+            .iter()
+            .filter(|c| c["method"] == "thread/start")
+            .count(),
+        1,
+        "Registration retry must reuse the saved session"
+    );
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].id, agent_id);
+    assert_eq!(agents[0].name, "Thread agent task");
+    assert_eq!(agents[0].persona, "Shared forum instructions A");
+    assert_eq!(agents[0].settings["model"], "fixture-model");
+    let credential: Value = serde_json::from_slice(
+        &std::fs::read(
+            f.dir
+                .path()
+                .join("worker.sessions.agents.agent-credentials")
+                .join(format!("{agent_id}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let token = credential["token"].as_str().unwrap();
+    // A normal agent bearer can create a child topic, but not alter forum defaults.
+    let child = f
+        .client
+        .post(format!("{}/api/board/create_topic", f.url))
+        .bearer_auth(token)
+        .json(&json!({"channel":1,"body":"Deliberate child task"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(child.status(), StatusCode::OK);
+    let child: Value = child.json().await.unwrap();
+    assert_eq!(child["threadAgent"]["worker"], f.worker_id);
+    let forbidden = f
+        .client
+        .post(format!("{}/api/board/set_thread_agent_defaults", f.url))
+        .bearer_auth(token)
+        .json(&json!({"instructions":"Changed by agent","worker":null,"model":null}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    let deadline = std::time::Instant::now() + Duration::from_secs(7);
+    loop {
+        let calls = std::fs::read_to_string(f.dir.path().join("codex-test.calls.jsonl"))
+            .unwrap_or_default();
+        let starts: Vec<Value> = calls
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|c| c["method"] == "turn/start" && c["params"]["threadId"] == agents[0].thread)
+            .collect();
+        if !starts.is_empty() {
+            let text = starts.iter().map(Value::to_string).collect::<String>();
+            assert!(text.contains("Board notifications"));
+            assert!(text.contains("Opening request"));
+            assert!(text.contains("Reply while worker is offline"));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "No notification turn was delivered"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
 }

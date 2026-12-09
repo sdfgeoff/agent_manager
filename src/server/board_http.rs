@@ -145,6 +145,15 @@ async fn operation(
         ));
     }
     let result = match op {
+        "thread_agent_defaults" => json!(app.store.thread_agent_defaults()?),
+        "set_thread_agent_defaults" => {
+            let defaults = serde_json::from_value::<crate::thread_agents::Defaults>(p.clone())
+                .map_err(|e| domain(e.into()))?;
+            app.store
+                .set_thread_agent_defaults(&defaults)
+                .map_err(domain)?;
+            json!(defaults)
+        }
         "list_agents" => {
             // Credentials and private delivery journals are never included.
             let agents = app.store.board_agents()?;
@@ -429,6 +438,51 @@ pub(super) fn start(app: &Arc<App>) {
                 Ok(_) => {}
                 Err(error) => tracing::error!(%error,"Cannot deliver due reminders"),
             }
+            // Provision reservations independently of delivery. The same persistent
+            // identity is reused after every failure, including server restarts.
+            if let Ok(jobs) = app.store.pending_thread_agents() {
+                for job in jobs {
+                    if retries
+                        .lock()
+                        .unwrap()
+                        .get(&job.id)
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(15))
+                    {
+                        continue;
+                    }
+                    let Some(worker) = job.worker.clone() else {
+                        let _ = app
+                            .store
+                            .thread_agent_error(job.topic, Some("No worker is configured"));
+                        continue;
+                    };
+                    if capable(&app, &worker).is_err() {
+                        continue;
+                    }
+                    let Ok(guard) = lock(&app, &job.id).try_lock_owned() else {
+                        continue;
+                    };
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let app = app.clone();
+                    let retries = retries.clone();
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        let _permit = permit;
+                        let result = provision_thread_agent(&app, &job, &worker).await;
+                        if let Err(error) = result {
+                            retries
+                                .lock()
+                                .unwrap()
+                                .insert(job.id.clone(), Instant::now());
+                            let _ = app.store.thread_agent_error(job.topic, Some(&error.1));
+                        }
+                        app.emit(json!({"type":"board_changed"}));
+                        app.board_wake.notify_one();
+                    });
+                }
+            }
             let agents = match app.store.board_agents() {
                 Ok(a) => a,
                 Err(e) => {
@@ -513,4 +567,55 @@ pub(super) fn start(app: &Arc<App>) {
             }
         }
     });
+}
+
+async fn provision_thread_agent(
+    app: &Arc<App>,
+    job: &crate::thread_agents::Pending,
+    worker: &str,
+) -> ApiResult<()> {
+    if app.store.board_agent(&job.id).is_err() {
+        let token = security::token();
+        app.store
+            .board_begin_registration(&job.id, worker, None, &token)
+            .map_err(domain)?;
+        let _credential = RegistrationCredential {
+            app: app.clone(),
+            id: job.id.clone(),
+            token_hash: security::digest(&token),
+        };
+        let mut config = job.config.clone();
+        config["id"] = json!(job.id);
+        config["token"] = json!(token);
+        config["host"] = json!(app.origin);
+        config["name"] = json!(job.name);
+        // Use a dedicated working directory instead of sharing unrelated agents' files.
+        config["cwd"] = json!(format!("~/.local/share/agentmanager/threads/{}", job.id));
+        let created = worker_call(
+            app.clone(),
+            worker.to_owned(),
+            "manager/agent/register".into(),
+            config,
+        )
+        .await?;
+        let a = Agent {
+            id: job.id.clone(),
+            handle: format!("thread-{}", job.id.replace('-', "")),
+            name: crate::thread_agents::display_name(&job.name),
+            worker: worker.into(),
+            thread: created["thread"]
+                .as_str()
+                .ok_or_else(|| rejected(StatusCode::BAD_GATEWAY, "Invalid worker agent response"))?
+                .into(),
+            persona: created["persona"].as_str().unwrap_or("").into(),
+            settings: created["settings"].clone(),
+            paused: true,
+            error: None,
+        };
+        app.store.board_add_agent(&a, &token).map_err(domain)?;
+    }
+    app.store
+        .finish_thread_agent(job.topic, &job.id)
+        .map_err(domain)?;
+    Ok(())
 }

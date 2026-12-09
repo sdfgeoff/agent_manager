@@ -1,3 +1,4 @@
+import { ThreadAgentSettings } from "./ThreadAgents";
 import React, { useEffect, useRef, useState } from "react";
 import {
   Bell,
@@ -316,6 +317,7 @@ export default function Settings() {
             </BusyButton>
           </form>
         </section>
+        <ThreadAgentSettings />
         <PushSettings key={pushKey} />
         <section className="settings-card user-settings">
           <div className="section-title">

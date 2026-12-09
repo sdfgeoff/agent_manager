@@ -15,6 +15,7 @@ pub mod search;
 pub mod security;
 pub mod server;
 pub mod store;
+pub mod thread_agents;
 pub mod updater;
 pub mod usage;
 pub mod webhook;

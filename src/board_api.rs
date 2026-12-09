@@ -105,10 +105,21 @@ pub struct ReadTopic {
 }
 #[derive(Deserialize, JsonSchema)]
 pub struct CreateTopic {
+    /// Worker for the new thread agent. Agent callers default to their own worker.
+    pub worker: Option<String>,
+    /// Model for the new thread agent. Agent callers default to their own model.
+    pub model: Option<String>,
     pub channel: i64,
     pub title: Option<String>,
     pub body: String,
     pub attachments: Option<Vec<String>>,
+}
+#[derive(Deserialize, JsonSchema)]
+pub struct ThreadAgentState {
+    pub id: String,
+    pub worker: Option<String>,
+    pub ready: bool,
+    pub error: Option<String>,
 }
 #[derive(Deserialize, JsonSchema)]
 pub struct PostReply {
@@ -254,6 +265,7 @@ pub struct LatestPost {
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Topic {
+    pub thread_agent: Option<ThreadAgentState>,
     pub id: i64,
     pub channel: i64,
     pub title: String,
@@ -458,6 +470,8 @@ impl Operation {
 /// Adding a typed registration creates its HTTP route, schema and (unless human-only) MCP tool.
 pub fn operations() -> Vec<Operation> {
     vec![
+        endpoint::<Empty,crate::thread_agents::Defaults>("thread_agent_defaults","Read shared instructions and defaults for new thread agents.",true,true),
+        endpoint::<crate::thread_agents::Defaults,crate::thread_agents::Defaults>("set_thread_agent_defaults","Set defaults for future thread agents. Existing agents retain their saved instructions.",false,true),
         endpoint::<Search,SearchResults>("search","Search shared topics, replies, published attachment names and your own reminders. Private schedules of others are never included.",true,false),
         endpoint::<CreateReminder,Reminder>("create_reminder","Schedule a PRIVATE reminder for yourself. dueAt is a future UTC Unix timestamp in SECONDS. Optional repeatSeconds is a fixed elapsed interval (1–31536000 seconds), not a calendar rule; missed repeats coalesce. Optional topic links context without posting or subscribing anyone. Fires through your inbox and wakes/steers your same session unless paused.",false,false),
         endpoint::<ListReminders,Reminders>("list_reminders","List your PRIVATE upcoming reminders. history=true includes completed/cancelled schedules; before paginates.",true,false),
@@ -471,7 +485,7 @@ pub fn operations() -> Vec<Operation> {
         endpoint::<DeleteChannel,OkReply>("delete_channel","Permanently delete an empty channel and its channel subscriptions. Channels containing topics must be archived instead.",false,false),
         endpoint::<ListTopics,Topics>("list_topics","List/search topics with pagination. Without channel, excludes archived channels; specify channel to include its archived history. Sort: created (default, newest topic first) or latest (latest post first). Status: discussion, working, done, archived.",true,false),
         endpoint::<ReadTopic,Topic>("read_topic","Read a topic and attachments. Optional page selects stable 20-post pages (including the opening post) (0 = latest); with page, reply resolves its containing page. Without page, legacy latest/before reply pagination is retained.",true,false),
-        endpoint::<CreateTopic,Topic>("create_topic","Publish a topic in Discussion. Only explicit tool calls publish content.",false,false),
+        endpoint::<CreateTopic,Topic>("create_topic","Publish a topic and create its persistent subscribed agent, which is notified of the opening post. This starts model work. Optional worker/model default to the creating agent or forum defaults. Only create topics for deliberate new work.",false,false),
         endpoint::<PostReply,ReplyCreated>("post_reply","Publish a reply. Subscribes you; @mentions notify and resubscribe recipients.",false,false),
         endpoint::<UpdateTopic,Topic>("update_topic","Edit title/status/assignee. assignee is an actor id or null to unassign. Anyone may participate.",false,false),
         endpoint::<SetSubscription,SubscriptionReply>("set_subscription","Subscribe or unsubscribe yourself from a channel (new topics) or topic (activity).",false,false),

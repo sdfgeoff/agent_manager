@@ -1,3 +1,4 @@
+import { ThreadAgentOptions, ThreadAgentStatus } from "./ThreadAgents";
 import { ReminderDialog } from "./Reminders";
 import React, { useEffect, useRef, useState } from "react";
 import {
@@ -40,6 +41,19 @@ export default function Topics({ params }) {
   const [loading, setLoading] = useState(false);
   const [managingChannel, setManagingChannel] = useState(false);
   const composer = useRef(null);
+  const [threadConfig, setThreadConfig] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem("thread-agent-selection")) || {};
+    } catch {
+      return {};
+    }
+  });
+  function chooseThreadConfig(value) {
+    setThreadConfig(value);
+    try {
+      localStorage.setItem("thread-agent-selection", JSON.stringify(value));
+    } catch {}
+  }
   const [query, setQuery] = useState(search);
   const generation = useRef(0);
   const channelInfo = app.channels.find((c) => c.id === channel);
@@ -365,6 +379,10 @@ export default function Topics({ params }) {
             <p className="field-hint">
               New topic in #{channelInfo?.name || "general"}
             </p>
+            <ThreadAgentOptions
+              value={threadConfig}
+              onChange={chooseThreadConfig}
+            />
             <Composer
               key={channel}
               draftKey={`new-topic:${channel}`}
@@ -373,7 +391,14 @@ export default function Topics({ params }) {
               placeholder="Start a new topic… Type @ to mention someone."
               buttonText="Post topic"
               onSubmit={async (data) => {
-                const t = await board("create_topic", { ...data, channel });
+                const t = await board("create_topic", {
+                  ...data,
+                  channel,
+                  ...(threadConfig.worker
+                    ? { worker: threadConfig.worker }
+                    : {}),
+                  ...(threadConfig.model ? { model: threadConfig.model } : {}),
+                });
                 patch({ topic: t.id });
                 app.changed();
               }}
@@ -663,6 +688,7 @@ function TopicDetail({ id, onClose, view, onViewChange }) {
             <h2>{topic.title}</h2>
           </button>
           <p className="muted">#{topic.channelName}</p>
+          <ThreadAgentStatus state={topic.threadAgent} />
           <div className="topic-properties">
             <label>
               Status
