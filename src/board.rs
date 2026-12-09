@@ -127,7 +127,7 @@ fn topic(db: &Connection, id: i64) -> Result<Value> {
         )
         .optional()?
         .unwrap_or_else(|| json!({"author":value["author"],"createdAt":value["createdAt"]}));
-    value["threadAgent"] = crate::thread_agents::state(db, id)?.map_or(Value::Null, |v| v);
+    value["threadAgent"] = crate::thread_agents::state(db, id)?.unwrap_or(Value::Null);
     Ok(value)
 }
 fn subscribe(tx: &Transaction<'_>, actor: &str, kind: &str, target: i64, yes: bool) -> Result<()> {
