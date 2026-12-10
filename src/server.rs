@@ -963,3 +963,131 @@ mod forum_approval_tests {
         assert!(receiver.try_recv().is_err());
     }
 }
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn later_agents_receive_notifications_despite_idle_agents_ahead() {
+        let dir = crate::test_support::tempdir();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .set_password(&security::hash_password("dispatch fixture").unwrap())
+            .unwrap();
+        let key = store.enrollment().unwrap();
+        let (worker, _) = store.enroll(&key, "fixture").unwrap();
+        for i in 0..25 {
+            store
+                .board_add_agent(
+                    &crate::board::Agent {
+                        id: format!("dispatch-agent-{i:02}"),
+                        handle: format!("dispatch-{i:02}"),
+                        name: format!("Agent {i}"),
+                        worker: worker.clone(),
+                        thread: format!("session-{i}"),
+                        persona: String::new(),
+                        settings: json!({}),
+                        paused: false,
+                        error: None,
+                    },
+                    &format!("fixture-token-{i}"),
+                )
+                .unwrap();
+        }
+        let target = store.board_agents().unwrap().pop().unwrap();
+        let actor = crate::board::Actor {
+            id: target.id.clone(),
+            handle: target.handle.clone(),
+            name: target.name.clone(),
+            kind: "agent".into(),
+        };
+        let due = crate::now() + 60;
+        store
+            .board(
+                &actor,
+                "create_reminder",
+                &json!({"message":"Deliver to a later agent", "dueAt":due}),
+            )
+            .unwrap();
+        store.fire_reminders(due).unwrap();
+        assert_eq!(store.board_pending(&target.id).unwrap().len(), 1);
+        let app = App::new(store, "http://127.0.0.1:1").unwrap();
+        let (sender, mut receiver) = mpsc::channel(128);
+        let (stop, _) = watch::channel(false);
+        app.peers.lock().unwrap().insert(
+            worker,
+            Peer {
+                generation: "fixture".into(),
+                sender,
+                stop,
+                version: None,
+                capabilities: vec!["board-agents".into()],
+                harness: None,
+            },
+        );
+        let weak = Arc::downgrade(&app);
+        let mock = tokio::spawn(async move {
+            while let Some(Wire::Request { id, .. }) = receiver.recv().await {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let Some(app) = weak.upgrade() else { break };
+                if let Some(pending) = app.pending.lock().unwrap().remove(&id) {
+                    let _ = pending.sender.send(Wire::Response {
+                        id,
+                        result: Some(json!({})),
+                        error: None,
+                    });
+                }
+            }
+        });
+        board_http::start(&app);
+        for _ in 0..6 {
+            app.board_wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        assert!(
+            app.store.board_pending(&target.id).unwrap().is_empty(),
+            "Later agent was starved by idle agents ahead in the scan"
+        );
+        // Continually arriving agents must join behind existing agents, rather than
+        // monopolizing the eight slots with an unserved/zero scheduling timestamp.
+        app.store
+            .board(
+                &actor,
+                "create_reminder",
+                &json!({"message":"Existing agent with new work", "dueAt":due}),
+            )
+            .unwrap();
+        app.store.fire_reminders(due).unwrap();
+        for round in 0..4 {
+            for i in 0..8 {
+                let n = 25 + round * 8 + i;
+                app.store
+                    .board_add_agent(
+                        &crate::board::Agent {
+                            id: format!("arrival-agent-{n:02}"),
+                            handle: format!("arrival-{n:02}"),
+                            name: format!("Arrival {n}"),
+                            worker: target.worker.clone(),
+                            thread: format!("arrival-session-{n}"),
+                            persona: String::new(),
+                            settings: json!({}),
+                            paused: false,
+                            error: None,
+                        },
+                        &format!("arrival-token-{n}"),
+                    )
+                    .unwrap();
+            }
+            app.board_wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let pending = app.store.board_pending(&target.id).unwrap();
+        mock.abort();
+        app.shutdown();
+        assert!(
+            pending.is_empty(),
+            "Newly arriving agents starved an existing agent"
+        );
+    }
+}

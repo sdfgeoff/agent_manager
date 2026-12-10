@@ -422,12 +422,33 @@ async fn attachment(
     Ok(response)
 }
 
+enum DispatchWork {
+    Provision(crate::thread_agents::Pending),
+    Deliver(Agent),
+}
+impl DispatchWork {
+    fn id(&self) -> &str {
+        match self {
+            Self::Provision(job) => &job.id,
+            Self::Deliver(agent) => &agent.id,
+        }
+    }
+    fn worker(&self) -> Option<&str> {
+        match self {
+            Self::Provision(job) => job.worker.as_deref(),
+            Self::Deliver(agent) => Some(&agent.worker),
+        }
+    }
+}
+
 pub(super) fn start(app: &Arc<App>) {
     let weak = Arc::downgrade(app);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         let retries = Arc::new(Mutex::new(HashMap::<String, Instant>::new()));
         let permits = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut last_started = HashMap::<String, u64>::new();
+        let mut sequence = 0_u64;
         loop {
             let Some(waiting) = weak.upgrade() else { break };
             tokio::select! {_=tick.tick()=>{},_=waiting.board_wake.notified()=>{}};
@@ -438,131 +459,143 @@ pub(super) fn start(app: &Arc<App>) {
                 Ok(_) => {}
                 Err(error) => tracing::error!(%error,"Cannot deliver due reminders"),
             }
-            // Provision reservations independently of delivery. The same persistent
-            // identity is reused after every failure, including server restarts.
-            if let Ok(jobs) = app.store.pending_thread_agents() {
-                for job in jobs {
-                    if retries
-                        .lock()
-                        .unwrap()
-                        .get(&job.id)
-                        .is_some_and(|t| t.elapsed() < Duration::from_secs(15))
-                    {
-                        continue;
-                    }
-                    let Some(worker) = job.worker.clone() else {
-                        let _ = app
-                            .store
-                            .thread_agent_error(job.topic, Some("No worker is configured"));
-                        continue;
-                    };
-                    if capable(&app, &worker).is_err() {
-                        continue;
-                    }
-                    let Ok(guard) = lock(&app, &job.id).try_lock_owned() else {
-                        continue;
-                    };
-                    let Ok(permit) = permits.clone().try_acquire_owned() else {
-                        continue;
-                    };
-                    let app = app.clone();
-                    let retries = retries.clone();
-                    tokio::spawn(async move {
-                        let _guard = guard;
-                        let _permit = permit;
-                        let result = provision_thread_agent(&app, &job, &worker).await;
-                        if let Err(error) = result {
-                            retries
-                                .lock()
-                                .unwrap()
-                                .insert(job.id.clone(), Instant::now());
-                            let _ = app.store.thread_agent_error(job.topic, Some(&error.1));
-                        }
-                        app.emit(json!({"type":"board_changed"}));
-                        app.board_wake.notify_one();
-                    });
-                }
+            // Share one fair queue between provisioning and delivery. Idle agents also
+            // need recovery/configuration polling, but must not repeatedly occupy all
+            // permits ahead of later agents with pending notifications.
+            let jobs = app.store.pending_thread_agents().unwrap_or_else(|error| {
+                tracing::error!(%error, "Cannot load thread agent reservations");
+                Vec::new()
+            });
+            let provisioning = jobs
+                .iter()
+                .map(|job| job.id.clone())
+                .collect::<std::collections::HashSet<_>>();
+            let mut work = jobs
+                .into_iter()
+                .map(DispatchWork::Provision)
+                .collect::<Vec<_>>();
+            match app.store.board_agents() {
+                Ok(agents) => work.extend(
+                    agents
+                        .into_iter()
+                        .filter(|agent| !provisioning.contains(&agent.id))
+                        .map(DispatchWork::Deliver),
+                ),
+                Err(error) => tracing::error!(%error, "Cannot load agents"),
             }
-            let agents = match app.store.board_agents() {
-                Ok(a) => a,
-                Err(e) => {
-                    tracing::error!(%e,"Cannot load agents");
-                    continue;
-                }
-            };
-            for agent in agents {
+            let current_ids = work
+                .iter()
+                .map(|job| job.id().to_owned())
+                .collect::<std::collections::HashSet<_>>();
+            last_started.retain(|id, _| current_ids.contains(id));
+            // New arrivals join the tail instead of jumping ahead of existing work.
+            for id in current_ids {
+                last_started.entry(id).or_insert(sequence);
+            }
+            work.sort_by_key(|job| last_started.get(job.id()).copied().unwrap_or(0));
+            for job in work {
+                let id = job.id().to_owned();
                 if retries
                     .lock()
                     .unwrap()
-                    .get(&agent.id)
+                    .get(&id)
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(15))
                 {
                     continue;
                 }
-                if capable(&app, &agent.worker).is_err() {
+                let Some(worker) = job.worker() else {
+                    if let DispatchWork::Provision(job) = &job {
+                        let _ = app
+                            .store
+                            .thread_agent_error(job.topic, Some("No worker is configured"));
+                    }
+                    continue;
+                };
+                if capable(&app, worker).is_err() {
                     continue;
                 }
-                let Ok(guard) = lock(&app, &agent.id).try_lock_owned() else {
+                let Ok(guard) = lock(&app, &id).try_lock_owned() else {
                     continue;
                 };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     continue;
                 };
+                // Only admitted work advances its position. Offline, busy or
+                // backoff-limited agents keep their place for a future pass.
+                sequence += 1;
+                last_started.insert(id.clone(), sequence);
                 let app = app.clone();
                 let retries = retries.clone();
                 tokio::spawn(async move {
+                    let _guard = guard;
                     let _permit = permit;
-                    let agent = match app.store.board_agent(&agent.id) {
-                        Ok(a) => a,
-                        Err(_) => return,
-                    };
-                    let pending = app.store.board_pending(&agent.id).unwrap_or_default();
-                    // Also synchronize pause/persona after reconnect, including idle agents.
-                    let config = json!({"id":agent.id,"persona":agent.persona,"paused":agent.paused,"settings":agent.settings});
-                    let outcome = async {
-                        worker_call(
-                            app.clone(),
-                            agent.worker.clone(),
-                            "manager/agent/configure".into(),
-                            config,
-                        )
-                        .await?;
-                        if !agent.paused {
-                            worker_call(
-                                app.clone(),
-                                agent.worker.clone(),
-                                "manager/agent/deliver".into(),
-                                json!({"id":agent.id,"notifications":pending}),
-                            )
-                            .await?;
-                            let ids = pending
-                                .iter()
-                                .filter_map(|n| n["id"].as_i64())
-                                .collect::<Vec<_>>();
-                            app.store.board_ack(&agent.id, &ids)?;
+                    match job {
+                        DispatchWork::Provision(job) => {
+                            let worker = job.worker.as_deref().unwrap();
+                            if let Err(error) = provision_thread_agent(&app, &job, worker).await {
+                                retries
+                                    .lock()
+                                    .unwrap()
+                                    .insert(job.id.clone(), Instant::now());
+                                let _ = app.store.thread_agent_error(job.topic, Some(&error.1));
+                            }
+                            app.emit(json!({"type":"board_changed"}));
+                            app.board_wake.notify_one();
                         }
-                        Ok::<_, ApiError>(())
-                    }
-                    .await;
-                    match outcome {
-                        Ok(()) => {
-                            if agent.error.is_some() {
-                                let _ = app.store.board_agent_error(&agent.id, None);
-                                app.emit(json!({"type":"board_changed"}));
+                        DispatchWork::Deliver(_) => {
+                            let agent = match app.store.board_agent(&id) {
+                                Ok(a) => a,
+                                Err(_) => return,
+                            };
+                            let pending = app.store.board_pending(&agent.id).unwrap_or_default();
+                            // Also synchronize pause/persona after reconnect, including idle agents.
+                            let config = json!({"id":agent.id,"persona":agent.persona,"paused":agent.paused,"settings":agent.settings});
+                            let outcome = async {
+                                worker_call(
+                                    app.clone(),
+                                    agent.worker.clone(),
+                                    "manager/agent/configure".into(),
+                                    config,
+                                )
+                                .await?;
+                                if !agent.paused {
+                                    worker_call(
+                                        app.clone(),
+                                        agent.worker.clone(),
+                                        "manager/agent/deliver".into(),
+                                        json!({"id":agent.id,"notifications":pending}),
+                                    )
+                                    .await?;
+                                    let ids = pending
+                                        .iter()
+                                        .filter_map(|n| n["id"].as_i64())
+                                        .collect::<Vec<_>>();
+                                    app.store.board_ack(&agent.id, &ids)?;
+                                }
+                                Ok::<_, ApiError>(())
+                            }
+                            .await;
+                            match outcome {
+                                Ok(()) => {
+                                    if agent.error.is_some() {
+                                        let _ = app.store.board_agent_error(&agent.id, None);
+                                        app.emit(json!({"type":"board_changed"}));
+                                    }
+                                }
+                                Err(error) => {
+                                    retries
+                                        .lock()
+                                        .unwrap()
+                                        .insert(agent.id.clone(), Instant::now());
+                                    if agent.error.as_deref() != Some(&error.1) {
+                                        let _ =
+                                            app.store.board_agent_error(&agent.id, Some(&error.1));
+                                        app.emit(json!({"type":"board_changed"}));
+                                    }
+                                }
                             }
                         }
-                        Err(error) => {
-                            retries
-                                .lock()
-                                .unwrap()
-                                .insert(agent.id.clone(), Instant::now());
-                            if agent.error.as_deref() != Some(&error.1) {
-                                let _ = app.store.board_agent_error(&agent.id, Some(&error.1));
-                                app.emit(json!({"type":"board_changed"}));
-                            }
-                        }
                     }
-                    drop(guard);
                 });
             }
         }
