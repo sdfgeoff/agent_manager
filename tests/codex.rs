@@ -610,7 +610,10 @@ async fn installed_codex_agent_configuration() {
     let reader = Runtime::spawn(binary.to_str().unwrap()).await.unwrap();
     let imported =
         agentmanager::agent_runtime::session_instructions(&reader, id, &started["thread"]).unwrap();
-    assert_eq!(imported, persona);
+    // Newer Codex releases append generated tool guidance to the developer
+    // message. The supplied persona must still survive intact and appear once.
+    assert!(imported.starts_with(persona), "{imported}");
+    assert_eq!(imported.matches(persona).count(), 1);
     // Discovery now comes from a real authenticated API, not a worker-local list.
     let store = agentmanager::store::Store::open(&dir.path().join("server")).unwrap();
     store.set_password("unused-native-smoke-hash").unwrap();
@@ -650,31 +653,9 @@ async fn installed_codex_agent_configuration() {
         .unwrap();
     let resumed=codex.call("thread/resume",json!({"threadId":id,"excludeTurns":true,"developerInstructions":"Updated persona","config":{"mcp_servers":{"agentmanager_board":{"command":env!("CARGO_BIN_EXE_worker"),"args":["mcp","--credential-file",credential],"required":true}}}})).await.unwrap();
     assert_eq!(resumed["thread"]["id"], id);
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let status = codex
-            .call("mcpServerStatus/list", json!({"threadId":id}))
-            .await
-            .unwrap();
-        if let Some(server) = status["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["name"] == "agentmanager_board")
-            && server["tools"].as_object().is_some_and(|t| {
-                t.contains_key("create_reminder")
-                    && t.contains_key("search")
-                    && t.contains_key("post_reply")
-            })
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "Board MCP tools unavailable: {status}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    // A required MCP must initialize successfully for resume to succeed. Native
+    // mcpServerStatus/list is intentionally outside the portable harness API;
+    // catalogue contents are covered by the MCP discovery integration tests.
     // Context-only empty threads are retained by the creating worker's catalogue;
     // Codex intentionally omits them from discovery by another process.
     let search = worker::dispatch(
