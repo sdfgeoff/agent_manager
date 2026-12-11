@@ -1254,3 +1254,54 @@ async fn forum_mcp_approvals_are_accepted_only_for_registered_active_agents() {
             .any(|r| r["params"]["threadId"] == standalone["thread"]["id"])
     );
 }
+
+#[tokio::test]
+async fn svg_attachments_preview_inline_under_an_inert_document_policy() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let f = Fixture::new().await;
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><style>rect{fill:#36c}</style><rect width="120" height="80"/><script>fetch('/api/board/overview')</script></svg>"##;
+    let file = f
+        .op(
+            "upload_attachment",
+            json!({"name":"mockup.svg","mime":"image/svg+xml","data":STANDARD.encode(svg)}),
+        )
+        .await;
+    let url = format!("{}/api/attachments/{}", f.url, file["id"].as_str().unwrap());
+    assert_eq!(
+        f.client.get(&url).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let response = f
+        .client
+        .get(&url)
+        .header("Cookie", &f.cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "image/svg+xml");
+    assert!(
+        response.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("inline;")
+    );
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    let policy = response.headers()["content-security-policy"]
+        .to_str()
+        .unwrap();
+    assert!(policy.split(';').any(|p| p.trim() == "sandbox"), "{policy}");
+    assert!(
+        policy.contains("default-src 'none'")
+            && policy.contains("style-src 'unsafe-inline'")
+            && !policy.contains("allow-scripts")
+    );
+    assert_eq!(response.text().await.unwrap(), svg);
+    let page = f.client.get(&f.url).send().await.unwrap();
+    assert!(
+        page.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("script-src 'self'")
+    );
+}

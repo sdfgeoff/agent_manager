@@ -388,7 +388,7 @@ async fn attachment(
     let (name, mime, bytes) = app.store.board_attachment(&who, &id).map_err(domain)?;
     let inline = matches!(
         mime.as_str(),
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml"
     );
     let safe = name
         .chars()
@@ -401,6 +401,14 @@ async fn attachment(
         })
         .collect::<String>();
     let mut response = bytes.into_response();
+    if mime == "image/svg+xml" {
+        // SVG is an image in <img>, but can be an active document in a new tab.
+        // Keep uploaded documents opaque and inert while allowing embedded styles.
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+        );
+    }
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(if inline {

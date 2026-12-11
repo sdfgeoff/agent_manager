@@ -386,9 +386,15 @@ export function Attachments({ files = [] }) {
               </button>
             )}
             <a href={url} target="_blank" rel="noopener noreferrer">
-              {["image/png", "image/jpeg", "image/gif", "image/webp"].includes(
-                file.mime,
-              ) && <img src={url} alt={file.name} loading="lazy" />}
+              {[
+                "image/png",
+                "image/jpeg",
+                "image/gif",
+                "image/webp",
+                "image/svg+xml",
+              ].includes(file.mime) && (
+                <img src={url} alt={file.name} loading="lazy" />
+              )}
               <span>
                 <Paperclip size={13} />
                 {file.name}
