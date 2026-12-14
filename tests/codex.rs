@@ -714,6 +714,52 @@ async fn session_search_reads_all_folders_without_resuming_or_starting_a_turn() 
 }
 
 #[tokio::test]
+async fn recorded_session_images_use_read_only_session_metadata_not_caller_paths() {
+    let dir = test_support::tempdir();
+    let binary = dir.path().join("codex-images");
+    std::fs::write(&binary, include_str!("fixtures/codex.py")).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let rollout = dir.path().join("images.jsonl");
+    let image = "data:image/png;base64,aGVsbG8=";
+    let records = [
+        json!({"type":"response_item","payload":{"type":"function_call","call_id":"image-call"}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{"id":"view","type":"ImageView","path":"/does/not/exist.png"}}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"image-call","output":[{"type":"input_image","image_url":image}]}}),
+    ];
+    std::fs::write(
+        &rollout,
+        records.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    )
+    .unwrap();
+    std::fs::write(
+        binary.with_extension("state.json"),
+        serde_json::to_vec(&json!({"session":{"id":"session","path":rollout,"turns":[]}})).unwrap(),
+    )
+    .unwrap();
+    let runtime = Runtime::spawn(binary.to_str().unwrap()).await.unwrap();
+    let result = worker::dispatch(
+        runtime.clone(),
+        "manager/session/images",
+        json!({"threadId":"session","itemId":"view","path":"/etc/passwd"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["images"], json!([image]));
+    assert!(
+        worker::dispatch(
+            runtime,
+            "manager/session/images",
+            json!({"threadId":"session","itemId":"not-in-session"})
+        )
+        .await
+        .is_err()
+    );
+    let calls = std::fs::read_to_string(binary.with_extension("calls.jsonl")).unwrap();
+    assert!(!calls.contains("thread/resume") && !calls.contains("turn/start"));
+    assert!(!calls.contains("/etc/passwd"));
+}
+
+#[tokio::test]
 async fn usage_is_recorded_without_browser_subscribers_and_survives_restart() {
     let dir = test_support::tempdir();
     let binary = dir.path().join("codex-test");

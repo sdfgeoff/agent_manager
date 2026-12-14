@@ -255,6 +255,7 @@ impl super::Harness for CodexAdapter {
             goals: true,
             token_usage: true,
             mcp: true,
+            session_images: true,
             sandbox_modes: vec![
                 "read-only".into(),
                 "workspace-write".into(),
@@ -365,6 +366,9 @@ impl super::Harness for CodexAdapter {
     }
     fn local_messages(&self, path: &std::path::Path) -> Result<Vec<Value>> {
         read_messages(path)
+    }
+    fn session_images(&self, session: &Value, item: &str) -> Result<Value> {
+        super::codex_images::read(session, item)
     }
 }
 

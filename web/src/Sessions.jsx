@@ -29,6 +29,8 @@ import {
   TEXT_PAGE_SIZE,
 } from "./sessionHistory";
 import SessionGoal from "./SessionGoal";
+import SessionImages from "./SessionImages";
+import { sessionItemText } from "./sessionImages";
 export default function Sessions({ params }) {
   const app = useApp();
   const worker =
@@ -722,6 +724,9 @@ export default function Sessions({ params }) {
                 >
                   <SessionItem
                     item={item}
+                    worker={worker}
+                    threadId={threadId}
+                    canRecover={selectedWorker?.harness?.sessionImages === true}
                     searchText={searchText}
                     harnessName={selectedWorker?.harness?.name || "Assistant"}
                   />
@@ -882,13 +887,23 @@ const SessionItem = React.memo(function SessionItem({
   item,
   searchText,
   harnessName,
+  worker,
+  threadId,
+  canRecover,
 }) {
   const [open, setOpen] = useState(false);
   if (["userMessage", "agentMessage"].includes(item.type)) {
     const text =
       item.type === "agentMessage"
         ? item.text || ""
-        : (item.content || []).map((c) => c.text || c.type).join("\n");
+        : (item.content || [])
+            .map(
+              (c) =>
+                c.text ||
+                (["image", "localImage"].includes(c.type) ? "" : c.type),
+            )
+            .filter(Boolean)
+            .join("\n");
     return (
       <article
         className={`chat-message ${item.type === "userMessage" ? "user" : "assistant"}`}
@@ -897,6 +912,12 @@ const SessionItem = React.memo(function SessionItem({
           {item.type === "userMessage" ? "You" : harnessName}
         </div>
         <RichText text={text} />
+        <SessionImages
+          item={item}
+          worker={worker}
+          threadId={threadId}
+          canRecover={canRecover}
+        />
       </article>
     );
   }
@@ -909,27 +930,35 @@ const SessionItem = React.memo(function SessionItem({
           ? "Reasoning"
           : item.type;
   return (
-    <details
-      className="tool-output"
-      onToggle={(event) => setOpen(event.currentTarget.open)}
-    >
-      <summary>{String(title).slice(0, 300)}</summary>
-      {open && (
-        <PagedToolOutput
-          text={String(
-            item.aggregatedOutput ||
-              item.output ||
-              (Array.isArray(item.summary)
-                ? item.summary
-                    .map((s) =>
-                      typeof s === "string" ? s : s.text || JSON.stringify(s),
-                    )
-                    .join("\n")
-                : JSON.stringify(item, null, 2)),
-          )}
-        />
-      )}
-    </details>
+    <>
+      <SessionImages
+        item={item}
+        worker={worker}
+        threadId={threadId}
+        canRecover={canRecover}
+      />
+      <details
+        className="tool-output"
+        onToggle={(event) => setOpen(event.currentTarget.open)}
+      >
+        <summary>{String(title).slice(0, 300)}</summary>
+        {open && (
+          <PagedToolOutput
+            text={String(
+              item.aggregatedOutput ||
+                item.output ||
+                (Array.isArray(item.summary)
+                  ? item.summary
+                      .map((s) =>
+                        typeof s === "string" ? s : s.text || JSON.stringify(s),
+                      )
+                      .join("\n")
+                  : sessionItemText(item)),
+            )}
+          />
+        )}
+      </details>
+    </>
   );
 });
 function Request({ request, worker, onAnswered }) {

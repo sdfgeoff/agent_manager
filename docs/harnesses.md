@@ -49,6 +49,13 @@ renaming and exit. Diagnostic notices are extensions. `with_board_tools` maps th
 required local MCP server to the backend's own configuration, preserving other
 configuration. `import_instructions` and `local_messages` contain native-file
 knowledge; another backend can decline local-file indexing and use history pages.
+The optional `sessionImages` capability and `session_images` adapter hook recover
+retained images for a session history item. The worker's read-only
+`manager/session/images` request accepts `threadId` and `itemId`, resolves session
+metadata through the adapter, then calls the hook off the async executor. It does
+not accept a filesystem path, resume a session or start inference. Responses contain
+up to four bounded raster data URLs. Existing workers omit this capability; the UI
+still renders embedded image content but doesn't issue recovery requests to them.
 
 ## Common records and compatibility
 

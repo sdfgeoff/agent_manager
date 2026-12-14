@@ -2133,3 +2133,33 @@ mark {
   width: auto;
   flex: 1 1 8rem;
 }
+.session-images {
+  margin: 0.65rem 0;
+}
+.session-image-label {
+  overflow-wrap: anywhere;
+  margin-bottom: 0.4rem;
+}
+.session-image-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+.session-image-preview {
+  padding: 0.25rem;
+  max-width: 100%;
+  background: var(--panel);
+}
+.session-image-preview img {
+  display: block;
+  max-width: 100%;
+  max-height: 240px;
+  object-fit: contain;
+}
+.session-image-full {
+  display: block;
+  max-width: 100%;
+  max-height: 75vh;
+  margin: auto;
+  object-fit: contain;
+}

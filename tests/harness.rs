@@ -28,6 +28,7 @@ impl Harness for MemoryHarness {
             goals: false,
             token_usage: false,
             mcp: true,
+            session_images: false,
             sandbox_modes: vec!["read-only".into()],
             approval_policies: vec!["never".into()],
             reasoning_efforts: vec![],

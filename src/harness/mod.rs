@@ -1,6 +1,7 @@
 //! Portable harness boundary. The worker owns persistence and delivery; adapters
 //! own process/protocol details. `compat` is the old browser wire vocabulary.
 pub mod codex;
+mod codex_images;
 pub mod compat;
 use anyhow::{Result, bail};
 use futures_util::future::BoxFuture;
@@ -25,6 +26,8 @@ pub struct Capabilities {
     pub goals: bool,
     pub token_usage: bool,
     pub mcp: bool,
+    #[serde(default)]
+    pub session_images: bool,
     pub sandbox_modes: Vec<String>,
     pub approval_policies: Vec<String>,
     #[serde(default)]
@@ -147,4 +150,8 @@ pub trait Harness: Send + Sync {
     fn import_instructions(&self, session: &Value) -> Result<String>;
     /// Optional native history acceleration. No other adapter reads Codex files.
     fn local_messages(&self, path: &std::path::Path) -> Result<Vec<Value>>;
+    /// Recover retained image bytes for a history item. No caller-supplied paths.
+    fn session_images(&self, _session: &Value, _item: &str) -> Result<Value> {
+        bail!("Recorded session images are not supported by this harness")
+    }
 }

@@ -217,6 +217,31 @@ async fn dispatch_compat(runtime: Arc<Runtime>, method: &str, params: Value) -> 
             json!({"persona":crate::agent_runtime::session_instructions(&runtime,id,&data["thread"])?}),
         );
     }
+    if method == "manager/session/images" {
+        let id = params["threadId"].as_str().context("Session id required")?;
+        let item = params["itemId"]
+            .as_str()
+            .context("History item id required")?
+            .to_owned();
+        anyhow::ensure!(
+            !id.is_empty() && !item.is_empty() && item.len() <= 512,
+            "Invalid history reference"
+        );
+        anyhow::ensure!(
+            runtime.harness().capabilities().session_images,
+            "Recorded session images are not supported by this harness"
+        );
+        // Read metadata only: no resume, writer lock, inference or arbitrary paths.
+        let data = runtime
+            .perform(
+                crate::harness::Operation::ReadSession,
+                json!({"threadId":id,"includeTurns":false}),
+            )
+            .await?;
+        let backend = runtime.harness();
+        return tokio::task::spawn_blocking(move || backend.session_images(&data["thread"], &item))
+            .await?;
+    }
     let thread = params["threadId"].as_str().unwrap_or("");
     if matches!(method, "thread/goal/set" | "thread/goal/clear") {
         anyhow::ensure!(!thread.is_empty(), "Session id required");
