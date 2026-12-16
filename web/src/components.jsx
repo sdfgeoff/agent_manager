@@ -364,6 +364,17 @@ function ModelPreview({ selection, onClose }) {
       <a href={attachmentUrl(selection.file)} download={selection.file.name}>
         Download original
       </a>
+      {modelFormat(selection.file) === "step" && (
+        <p className="muted">
+          <a
+            href="/cad-importer/NOTICE.txt"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            CAD importer licences and source
+          </a>
+        </p>
+      )}
     </Modal>
   );
 }

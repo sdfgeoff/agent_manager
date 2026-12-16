@@ -8,6 +8,9 @@ test("model uploads can be identified by filename or MIME type", () => {
     "glb",
   );
   assert.equal(modelFormat({ name: "part", mime: "model/stl" }), "stl");
+  for (const name of ["lid.STEP", "assembly.StP"])
+    assert.equal(modelFormat({ name, mime: "application/octet-stream" }), "step");
+  assert.equal(modelFormat({ name: "part", mime: "application/step" }), "step");
   assert.equal(
     modelFormat({ name: "notes.txt", mime: "text/plain" }),
     undefined,

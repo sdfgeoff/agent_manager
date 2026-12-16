@@ -3,8 +3,8 @@ export function attachmentUrl(file) {
 }
 
 export function modelFormat(file) {
-  const ext = /\.(glb|gltf|stl)$/i.exec(file.name)?.[1].toLowerCase();
-  if (ext) return ext;
+  const ext = /\.(glb|gltf|stl|step|stp)$/i.exec(file.name)?.[1].toLowerCase();
+  if (ext) return ext === "stp" ? "step" : ext;
   switch (file.mime) {
     case "model/gltf-binary":
       return "glb";
@@ -12,6 +12,10 @@ export function modelFormat(file) {
       return "gltf";
     case "model/stl":
       return "stl";
+    case "model/step":
+    case "application/step":
+    case "application/x-step":
+      return "step";
   }
 }
 

@@ -75,6 +75,79 @@ export async function showModel(canvas, file, files, signal, notify) {
           side: THREE.DoubleSide,
         }),
       );
+    } else if (format === "step") {
+      const { importStep } = await import("./stepImport");
+      signal.throwIfAborted();
+      const meshes = await importStep(bytes, signal);
+      model = new THREE.Group();
+      for (const part of meshes) {
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute(
+          "position",
+          new THREE.BufferAttribute(part.position, 3),
+        );
+        geometry.setIndex(new THREE.BufferAttribute(part.index, 1));
+        if (part.normal)
+          geometry.setAttribute(
+            "normal",
+            new THREE.BufferAttribute(part.normal, 3),
+          );
+        else geometry.computeVertexNormals();
+        const material = (color) =>
+          new THREE.MeshStandardMaterial({
+            color:
+              Array.isArray(color) &&
+              color.length === 3 &&
+              color.every((v) => Number.isFinite(v) && v >= 0 && v <= 1)
+                ? new THREE.Color().setRGB(...color, THREE.SRGBColorSpace)
+                : 0xb8c9d1,
+            side: THREE.DoubleSide,
+          });
+        const materials = [material(part.color)];
+        const colors = new Map();
+        if (part.faces?.length) {
+          for (const face of part.faces) {
+            const start = face.first * 3,
+              count = (face.last - face.first + 1) * 3;
+            if (
+              !Number.isInteger(start) ||
+              !Number.isInteger(count) ||
+              start < 0 ||
+              count < 0 ||
+              start + count > part.index.length
+            )
+              throw new Error(
+                "The STEP importer returned invalid face geometry.",
+              );
+            let index = 0;
+            if (face.color) {
+              const key = face.color.join(",");
+              if (!colors.has(key) && materials.length < 256) {
+                colors.set(key, materials.length);
+                materials.push(material(face.color));
+              }
+              index = colors.get(key) || 0;
+            }
+            const previous = geometry.groups.at(-1);
+            if (
+              previous?.materialIndex === index &&
+              previous.start + previous.count === start
+            )
+              previous.count += count;
+            else geometry.addGroup(start, count, index);
+          }
+        }
+        if (geometry.groups.length > 2000) {
+          geometry.clearGroups();
+          for (const extra of materials.splice(1)) extra.dispose();
+        }
+        const mesh = new THREE.Mesh(
+          geometry,
+          geometry.groups.length ? materials : materials[0],
+        );
+        mesh.name = part.name || "STEP part";
+        model.add(mesh);
+      }
     } else {
       const gltf = await new GLTFLoader(manager).parseAsync(bytes, "");
       model = gltf.scene;
@@ -111,7 +184,7 @@ export async function showModel(canvas, file, files, signal, notify) {
       sphere.radius / 100,
       sphere.radius * 100,
     );
-    if (format === "stl") camera.up.set(0, 0, 1);
+    if (["stl", "step"].includes(format)) camera.up.set(0, 0, 1);
     controls = new OrbitControls(camera, canvas);
     controls.target.copy(sphere.center);
     controls.minDistance = sphere.radius * 0.03;
@@ -130,7 +203,7 @@ export async function showModel(canvas, file, files, signal, notify) {
       Math.tan(THREE.MathUtils.degToRad(20)) * Math.min(1, width / height),
     );
     camera.position
-      .set(1, format === "stl" ? -1.4 : 0.7, 1)
+      .set(1, ["stl", "step"].includes(format) ? -1.4 : 0.7, 1)
       .normalize()
       .multiplyScalar((1.1 * sphere.radius) / Math.sin(halfAngle))
       .add(sphere.center);

@@ -235,6 +235,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(presence::routes())
         .route("/", get(frontend_asset))
         .route("/assets/{*path}", get(frontend_asset))
+        .route("/cad-importer/{*path}", get(frontend_asset))
         .route("/sw.js", get(frontend_asset))
         .route("/manifest.webmanifest", get(frontend_asset))
         .route("/icon.svg", get(frontend_asset))
@@ -260,7 +261,20 @@ async fn frontend_asset(request: Request) -> Response {
     let name = request.uri().path().trim_start_matches('/');
     let name = if name.is_empty() { "index.html" } else { name };
     match frontend::asset(name) {
-        Some((mime, bytes)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+        Some((mime, bytes)) => {
+            let mut response = ([(header::CONTENT_TYPE, mime)], bytes).into_response();
+            if name.starts_with("assets/stepWorker-") && name.ends_with(".js") {
+                // Emscripten's bindings generate JavaScript wrappers. Permit that
+                // only in this isolated classic worker, never in board pages.
+                response.headers_mut().insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(
+                        "default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'self'",
+                    ),
+                );
+            }
+            response
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -269,7 +283,7 @@ async fn security_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     // Routes serving untrusted documents may supply a stricter policy.
     response.headers_mut().entry(header::CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static(
-        "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' blob: data:; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; connect-src 'self' blob: data:; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     ));
     for (key, value) in [
         ("x-content-type-options", "nosniff"),

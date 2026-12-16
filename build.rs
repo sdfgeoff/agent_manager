@@ -20,6 +20,8 @@ fn collect(root: &Path, path: &Path, out: &mut String) {
                 "css" => "text/css; charset=utf-8",
                 "svg" => "image/svg+xml",
                 "png" => "image/png",
+                "wasm" => "application/wasm",
+                "txt" => "text/plain; charset=utf-8",
                 "webmanifest" => "application/manifest+json",
                 _ => "application/octet-stream",
             };

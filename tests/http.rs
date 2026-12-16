@@ -23,6 +23,62 @@ struct Server {
 }
 
 #[tokio::test]
+async fn cad_importer_assets_allow_runtime_bindings_only_in_the_isolated_worker() {
+    let server = Server::new().await;
+    let page = server.client.get(&server.url).send().await.unwrap();
+    let policy = page.headers()["content-security-policy"].to_str().unwrap();
+    assert!(!policy.contains("'unsafe-eval'"));
+    assert!(!policy.contains("'unsafe-inline'"));
+    let assets = std::fs::read_dir("web/dist/assets")
+        .unwrap()
+        .map(|p| p.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let worker = assets
+        .iter()
+        .find(|p| p.starts_with("stepWorker-"))
+        .unwrap();
+    let response = server
+        .client
+        .get(format!("{}/assets/{worker}", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let worker_policy = response.headers()["content-security-policy"]
+        .to_str()
+        .unwrap();
+    assert!(worker_policy.contains("'unsafe-eval'"));
+    assert!(worker_policy.contains("default-src 'none'"));
+    let wasm = assets.iter().find(|p| p.ends_with(".wasm")).unwrap();
+    let response = server
+        .client
+        .get(format!("{}/assets/{wasm}", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["content-type"], "application/wasm");
+    for name in [
+        "NOTICE.txt",
+        "license.occt.txt",
+        "license.occt-import-js.txt",
+    ] {
+        let response = server
+            .client
+            .get(format!("{}/cad-importer/{name}", server.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/plain")
+        );
+    }
+}
+
+#[tokio::test]
 async fn presence_is_self_only_aggregates_devices_and_drops_revoked_sessions() {
     let server = Server::new().await;
     let endpoint = format!("{}/api/presence", server.url);
