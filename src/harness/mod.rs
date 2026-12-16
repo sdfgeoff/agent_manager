@@ -32,6 +32,9 @@ pub struct Capabilities {
     pub approval_policies: Vec<String>,
     #[serde(default)]
     pub reasoning_efforts: Vec<String>,
+    /// The model catalogue supplies the effort choices for this harness.
+    #[serde(default)]
+    pub model_reasoning_efforts: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

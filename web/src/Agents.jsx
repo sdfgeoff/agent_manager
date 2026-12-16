@@ -11,6 +11,7 @@ import {
   ArrowUp,
 } from "lucide-react";
 import { board, rpc, href, navigate, authGuard } from "./api";
+import { reasoningEfforts } from "./harness";
 import { useApp } from "./context";
 import { Modal, ErrorMessage, BusyButton, Avatar } from "./components";
 export function FolderPicker({ worker, value, onChange }) {
@@ -155,12 +156,7 @@ export function HarnessFields({ config, setConfig, models = [], harness }) {
   const choices = (supported, selected) => [
     ...new Set([...supported, selected].filter(Boolean)),
   ];
-  const efforts = harness?.reasoningEfforts || [
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-  ];
+  const efforts = reasoningEfforts(harness, models, config.model);
   const policyLabels = {
     "on-request": "When requested",
     untrusted: "Untrusted commands",
@@ -179,7 +175,21 @@ export function HarnessFields({ config, setConfig, models = [], harness }) {
           list="available-models"
           value={config.model || ""}
           placeholder="Worker default"
-          onChange={(e) => setConfig((c) => ({ ...c, model: e.target.value }))}
+          onChange={(e) => {
+            const model = e.target.value;
+            const known = models.some(
+              (m) => m.id === model || m.model === model,
+            );
+            const supported = reasoningEfforts(harness, models, model);
+            setConfig((c) => ({
+              ...c,
+              model,
+              effort:
+                (known || !model) && !supported.includes(c.effort)
+                  ? ""
+                  : c.effort,
+            }));
+          }}
         />
         <datalist id="available-models">
           {models.map((m) => (
@@ -190,7 +200,7 @@ export function HarnessFields({ config, setConfig, models = [], harness }) {
         </datalist>
       </label>
       <div className="form-columns">
-        {efforts.length > 0 && (
+        {(efforts.length > 0 || config.effort) && (
           <label>
             Reasoning effort
             <select
@@ -200,6 +210,11 @@ export function HarnessFields({ config, setConfig, models = [], harness }) {
               }
             >
               <option value="">Default</option>
+              {config.effort && !efforts.includes(config.effort) && (
+                <option value={config.effort} disabled>
+                  {config.effort} (current)
+                </option>
+              )}
               {efforts.map((e) => (
                 <option key={e}>{e}</option>
               ))}

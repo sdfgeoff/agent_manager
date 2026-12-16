@@ -226,7 +226,8 @@ impl Runtime {
         }
         if let Some(effort) = params["reasoningEffort"].as_str() {
             anyhow::ensure!(
-                capabilities.reasoning_efforts.iter().any(|e| e == effort),
+                (capabilities.model_reasoning_efforts && !effort.trim().is_empty())
+                    || capabilities.reasoning_efforts.iter().any(|e| e == effort),
                 "Harness does not support requested reasoning effort: {effort}"
             );
         }

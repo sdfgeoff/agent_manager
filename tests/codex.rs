@@ -188,9 +188,13 @@ async fn discovery_spans_cli_and_desktop_folders_and_keeps_empty_managed_session
     .unwrap();
     let codex = Runtime::spawn(binary.to_str().unwrap()).await.unwrap();
     let empty = codex
-        .call("thread/start", json!({"cwd":dir.path()}))
+        .call(
+            "thread/start",
+            json!({"cwd":dir.path(),"reasoningEffort":"persistent"}),
+        )
         .await
         .unwrap();
+    assert_eq!(empty["reasoningEffort"], "persistent");
     let empty_id = empty["thread"]["id"].as_str().unwrap();
     let first = worker::dispatch(
         codex.clone(),

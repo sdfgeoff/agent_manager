@@ -262,6 +262,7 @@ impl super::Harness for CodexAdapter {
                 "danger-full-access".into(),
             ],
             approval_policies: vec!["on-request".into(), "untrusted".into(), "never".into()],
+            model_reasoning_efforts: true,
             reasoning_efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
         }
     }

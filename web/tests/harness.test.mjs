@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { harnessRequest } from "../src/harness.js";
+import { harnessRequest, reasoningEfforts } from "../src/harness.js";
 test("mixed old/new workers keep RPC compatibility while new sessions carry harness identity", () => {
   const params = { threadId: "native/opaque:1", input: [{ type: "text", text: "Continue" }] };
   assert.deepEqual(harnessRequest(null, "turn/start", params), { method: "turn/start", params });
@@ -13,4 +13,15 @@ test("mixed old/new workers keep RPC compatibility while new sessions carry harn
     method: "manager/respond_to_approval", params: { requestId: 7, result: { decision: "accept" } },
   });
   assert.deepEqual(harnessRequest({ id: "other" }, "manager/status", {}), { method: "manager/status", params: {} });
+});
+
+test("reasoning efforts follow the selected model and worker capabilities", () => {
+  const models = [
+    { id: "a", isDefault: true, supportedReasoningEfforts: [{reasoningEffort:"low"}] },
+    { id: "b", supportedReasoningEfforts: [{reasoningEffort:"persistent"}] },
+  ];
+  const worker = {modelReasoningEfforts:true, reasoningEfforts:["low"]};
+  assert.deepEqual(reasoningEfforts(worker, models, "b"), ["persistent"]);
+  assert.deepEqual(reasoningEfforts(worker, models, ""), ["low"]);
+  assert.deepEqual(reasoningEfforts({reasoningEfforts:["low"]}, models, "b"), []);
 });

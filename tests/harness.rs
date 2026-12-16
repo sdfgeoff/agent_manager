@@ -31,6 +31,7 @@ impl Harness for MemoryHarness {
             session_images: false,
             sandbox_modes: vec!["read-only".into()],
             approval_policies: vec!["never".into()],
+            model_reasoning_efforts: false,
             reasoning_efforts: vec![],
         }
     }

@@ -39,3 +39,22 @@ export function harnessRequest(harness, method, params) {
     },
   };
 }
+
+export function reasoningEfforts(harness, models, selected) {
+  const fallback = harness?.reasoningEfforts ?? [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+  ];
+  const model = models.find((m) =>
+    selected ? m.model === selected || m.id === selected : m.isDefault,
+  );
+  if (!Array.isArray(model?.supportedReasoningEfforts)) return fallback;
+  const advertised = model.supportedReasoningEfforts.map(
+    (e) => e.reasoningEffort,
+  );
+  return harness?.modelReasoningEfforts
+    ? advertised
+    : fallback.filter((e) => advertised.includes(e));
+}
