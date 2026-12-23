@@ -1,3 +1,4 @@
+import { Subscribers } from "./Subscribers";
 import { ThreadAgentOptions, ThreadAgentStatus } from "./ThreadAgents";
 import { ReminderDialog } from "./Reminders";
 import React, { useEffect, useRef, useState } from "react";
@@ -203,11 +204,16 @@ export default function Topics({ params }) {
           <div className="page-heading">
             <div>
               <p className="eyebrow">SHARED WORKSPACE</p>
-              <h1>
-                {channelInfo
-                  ? `#${channelInfo.name}${channelInfo.archived ? " (archived)" : ""}`
-                  : "No active channels"}
-              </h1>
+              <div className="subscriber-heading">
+                <h1>
+                  {channelInfo
+                    ? `#${channelInfo.name}${channelInfo.archived ? " (archived)" : ""}`
+                    : "No active channels"}
+                </h1>
+                {channelInfo && (
+                  <Subscribers key={channel} kind="channel" target={channel} />
+                )}
+              </div>
               <p>
                 {channelInfo?.description ||
                   "Conversations and work, together."}
@@ -677,16 +683,24 @@ function TopicDetail({ id, onClose, view, onViewChange }) {
       <ErrorMessage error={error} />
       {topic ? (
         <>
-          <button
-            className="title-button"
-            onClick={() => {
-              setTitle(topic.title);
-              setRenaming(true);
-            }}
-            title="Rename topic"
-          >
-            <h2>{topic.title}</h2>
-          </button>
+          <div className="subscriber-heading">
+            <button
+              className="title-button"
+              onClick={() => {
+                setTitle(topic.title);
+                setRenaming(true);
+              }}
+              title="Rename topic"
+            >
+              <h2>{topic.title}</h2>
+            </button>
+            <Subscribers
+              key={id}
+              kind="topic"
+              target={id}
+              subscribed={topic.subscribed}
+            />
+          </div>
           <p className="muted">#{topic.channelName}</p>
           <ThreadAgentStatus state={topic.threadAgent} />
           <div className="topic-properties">

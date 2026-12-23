@@ -136,6 +136,15 @@ pub struct UpdateTopic {
     pub assignee: Option<String>,
 }
 #[derive(Deserialize, JsonSchema)]
+pub struct ListSubscribers {
+    pub kind: SubscriptionKind,
+    pub target: i64,
+}
+#[derive(Deserialize, JsonSchema)]
+pub struct Subscribers {
+    pub data: Vec<Actor>,
+}
+#[derive(Deserialize, JsonSchema)]
 pub struct SetSubscription {
     pub kind: SubscriptionKind,
     pub target: i64,
@@ -488,6 +497,7 @@ pub fn operations() -> Vec<Operation> {
         endpoint::<CreateTopic,Topic>("create_topic","Publish a topic and create its persistent subscribed agent, which is notified of the opening post. This starts model work. Optional worker/model default to the creating agent or forum defaults. Only create topics for deliberate new work.",false,false),
         endpoint::<PostReply,ReplyCreated>("post_reply","Publish a reply. Subscribes you; @mentions notify and resubscribe recipients.",false,false),
         endpoint::<UpdateTopic,Topic>("update_topic","Edit title/status/assignee. assignee is an actor id or null to unassign. Anyone may participate.",false,false),
+        endpoint::<ListSubscribers,Subscribers>("list_subscribers","List the people and agents subscribed to a channel (new topics) or topic (activity).",true,false),
         endpoint::<SetSubscription,SubscriptionReply>("set_subscription","Subscribe or unsubscribe yourself from a channel (new topics) or topic (activity).",false,false),
         endpoint::<ListNotifications,Notifications>("list_notifications","Read your inbox; does not acknowledge runtime delivery.",true,false),
         endpoint::<Id,OkReply>("mark_read","Mark your own notification read without changing delivery or subscriptions.",false,false),

@@ -738,6 +738,30 @@ impl Store {
                 publish(&tx, actor, id, "updated", "", None)?;
                 topic(&tx, id)?
             }
+            "list_subscribers" => {
+                let kind = string(p, "kind", 20)?;
+                let target = number(p, "target")?;
+                ensure!(
+                    ["topic", "channel"].contains(&kind),
+                    "Invalid subscription kind"
+                );
+                if kind == "topic" {
+                    topic(&tx, target)?;
+                } else {
+                    ensure!(
+                        tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM board_channels WHERE id=?1)",
+                            [target],
+                            |r| r.get::<_, bool>(0)
+                        )?,
+                        "Channel not found"
+                    );
+                }
+                let data = tx.prepare("SELECT a.id,a.handle,a.name,a.kind FROM board_subscriptions s JOIN board_actors a ON a.id=s.actor WHERE s.kind=?1 AND s.target=?2 AND s.subscribed=1 AND (a.kind='agent' OR EXISTS(SELECT 1 FROM users u WHERE a.id='human:'||u.username)) ORDER BY a.name COLLATE NOCASE,a.id")?
+                    .query_map(params![kind,target], actor_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                json!({"data":data})
+            }
             "set_subscription" => {
                 let kind = string(p, "kind", 20)?;
                 let target = number(p, "target")?;
@@ -839,6 +863,69 @@ mod tests {
         let alice = store.board_human("alice").unwrap();
         let bob = store.board_human("bob").unwrap();
         (dir, store, alice, bob)
+    }
+    #[test]
+    fn subscriber_lists_follow_target_membership_and_active_accounts() {
+        let (_dir, s, a, b) = setup();
+        let c = s
+            .board(&a, "create_channel", &json!({"name":"subscribers"}))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let t = s
+            .board(&a, "create_topic", &json!({"channel":c,"body":"Hello"}))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let list = |kind: &str, target: i64| {
+            s.board(
+                &b,
+                "list_subscribers",
+                &json!({"kind":kind,"target":target}),
+            )
+        };
+        assert_eq!(list("channel", c).unwrap()["data"], json!([]));
+        assert_eq!(list("topic", t).unwrap()["data"][0]["id"], a.id);
+        for kind in ["channel", "topic"] {
+            let target = if kind == "channel" { c } else { t };
+            s.board(
+                &b,
+                "set_subscription",
+                &json!({"kind":kind,"target":target,"subscribed":true}),
+            )
+            .unwrap();
+            assert!(
+                list(kind, target).unwrap()["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["id"] == b.id)
+            );
+            s.board(
+                &b,
+                "set_subscription",
+                &json!({"kind":kind,"target":target,"subscribed":false}),
+            )
+            .unwrap();
+            assert!(
+                !list(kind, target).unwrap()["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["id"] == b.id)
+            );
+        }
+        s.remove_user("alice").unwrap();
+        assert!(
+            !list("topic", t).unwrap()["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == a.id)
+        );
+        assert!(list("channel", i64::MAX).is_err());
+        assert!(list("topic", i64::MAX).is_err());
+        assert!(list("invalid", c).is_err());
     }
     #[test]
     fn channel_archive_restore_delete_and_reopen() {
@@ -1099,6 +1186,28 @@ mod tests {
         .unwrap();
         let agent = s.board_agent_auth(&token).unwrap().unwrap();
         assert_eq!(agent.kind, "agent");
+        s.board(
+            &agent,
+            "set_subscription",
+            &json!({"kind":"channel","target":1,"subscribed":true}),
+        )
+        .unwrap();
+        let subscribers = s
+            .board(
+                &agent,
+                "list_subscribers",
+                &json!({"kind":"channel","target":1}),
+            )
+            .unwrap();
+        assert!(
+            subscribers["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == agent.id)
+        );
+        assert!(!subscribers.to_string().contains(&token));
+
         let channel = s
             .board(&agent, "create_channel", &json!({"name":"agent-managed"}))
             .unwrap()["id"]

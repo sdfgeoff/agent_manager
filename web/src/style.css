@@ -2163,3 +2163,59 @@ mark {
   margin: auto;
   object-fit: contain;
 }
+
+.subscriber-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem 1rem;
+}
+.subscriber-heading h1,
+.subscriber-heading h2 {
+  margin: 0;
+}
+.subscriber-heading .title-button {
+  min-width: 0;
+}
+.subscribers-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.8rem;
+  flex-shrink: 0;
+}
+.subscriber-faces {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+}
+.subscriber-faces .presence-dot {
+  display: none;
+}
+.subscriber-overflow {
+  font-size: 0.75rem;
+}
+.subscriber-list {
+  list-style: none;
+  padding: 0;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+.subscriber-list li {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 0;
+}
+.subscriber-list li div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.subscriber-list li span.muted {
+  display: block;
+}
+@media (max-width: 600px) {
+  .subscriber-faces {
+    display: none;
+  }
+}
