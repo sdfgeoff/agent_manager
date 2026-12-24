@@ -50,6 +50,14 @@ CREATE INDEX IF NOT EXISTS board_notification_delivery ON board_notifications(re
 CREATE INDEX IF NOT EXISTS board_topic_channel ON board_topics(channel,id);
 CREATE INDEX IF NOT EXISTS board_reply_topic ON board_replies(topic,id);
 CREATE TABLE IF NOT EXISTS board_attachments(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES board_actors(id),name TEXT NOT NULL,mime TEXT NOT NULL,size INTEGER NOT NULL,topic INTEGER REFERENCES board_topics(id),reply INTEGER REFERENCES board_replies(id));
+CREATE TABLE IF NOT EXISTS board_topic_events(id INTEGER PRIMARY KEY AUTOINCREMENT,topic INTEGER NOT NULL REFERENCES board_topics(id),actor TEXT NOT NULL REFERENCES board_actors(id),kind TEXT NOT NULL,old_value TEXT,new_value TEXT,after_reply INTEGER NOT NULL,created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS board_topic_events_page ON board_topic_events(topic,after_reply,id);
+CREATE TRIGGER IF NOT EXISTS board_subscription_insert_event AFTER INSERT ON board_subscriptions WHEN NEW.kind='topic' AND NEW.subscribed=1 BEGIN
+ INSERT INTO board_topic_events(topic,actor,kind,after_reply,created_at) VALUES(NEW.target,NEW.actor,'subscribed',COALESCE((SELECT MAX(id) FROM board_replies WHERE topic=NEW.target),0),unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS board_subscription_update_event AFTER UPDATE OF subscribed ON board_subscriptions WHEN NEW.kind='topic' AND OLD.subscribed!=NEW.subscribed BEGIN
+ INSERT INTO board_topic_events(topic,actor,kind,after_reply,created_at) VALUES(NEW.target,NEW.actor,CASE WHEN NEW.subscribed=1 THEN 'subscribed' ELSE 'unsubscribed' END,COALESCE((SELECT MAX(id) FROM board_replies WHERE topic=NEW.target),0),unixepoch());
+END;
 CREATE TABLE IF NOT EXISTS board_requests(actor TEXT NOT NULL,request TEXT NOT NULL,operation TEXT NOT NULL,input TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(actor,request));
 ")?;
     let has_archived = db
@@ -726,6 +734,15 @@ impl Store {
                     ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM board_actors a WHERE id=?1 AND (kind='agent' OR EXISTS(SELECT 1 FROM users u WHERE a.id='human:'||u.username)))",[a],|r|r.get::<_,bool>(0))?,"Assignee is not an active participant");
                     subscribe(&tx, a, "topic", id, true)?;
                 }
+                for (kind, previous, next) in [
+                    ("title", old["title"].as_str(), Some(title)),
+                    ("status", old["status"].as_str(), Some(status)),
+                    ("assignee", old["assignee"].as_str(), assignee),
+                ] {
+                    if previous != next {
+                        tx.execute("INSERT INTO board_topic_events(topic,actor,kind,old_value,new_value,after_reply,created_at) VALUES(?1,?2,?3,?4,?5,COALESCE((SELECT MAX(id) FROM board_replies WHERE topic=?1),0),?6)",params![id,actor.id,kind,previous,next,now()])?;
+                    }
+                }
                 tx.execute("UPDATE board_topics SET title=?1,status=?2,assignee=?3,updated_at=?4 WHERE id=?5",params![title,status,assignee,now(),id])?;
                 if title != old["title"].as_str().unwrap() {
                     tx.execute("UPDATE board_actors SET name=?1 WHERE id=(SELECT id FROM board_thread_agents WHERE topic=?2)", params![crate::thread_agents::display_name(title),id])?;
@@ -737,6 +754,42 @@ impl Store {
                 }
                 publish(&tx, actor, id, "updated", "", None)?;
                 topic(&tx, id)?
+            }
+            "list_topic_events" => {
+                let id = number(p, "topic")?;
+                topic(&tx, id)?;
+                let after = p["after"].as_i64().unwrap_or(0);
+                ensure!(after >= 0, "Invalid event cursor");
+                let mut lower = 0;
+                let mut upper = i64::MAX;
+                if let Some(page) = p["page"].as_i64() {
+                    let count: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM board_replies WHERE topic=?1",
+                        [id],
+                        |r| r.get(0),
+                    )?;
+                    let pages = (count + 20) / 20;
+                    ensure!(page >= 0 && page <= pages, "Invalid event page");
+                    let page = if page == 0 { pages } else { page };
+                    let boundary = |offset: i64| -> rusqlite::Result<Option<i64>> {
+                        tx.query_row("SELECT id FROM board_replies WHERE topic=?1 ORDER BY id LIMIT 1 OFFSET ?2",params![id,offset],|r|r.get(0)).optional()
+                    };
+                    if page > 1 {
+                        lower = boundary((page - 1) * 20 - 1)?.context("Event page not found")?;
+                    }
+                    upper = boundary(page * 20 - 1)?.unwrap_or(i64::MAX);
+                }
+                let mut data = tx.prepare("SELECT id,actor,kind,old_value,new_value,after_reply,created_at FROM board_topic_events WHERE topic=?1 AND id>?2 AND after_reply>=?3 AND after_reply<?4 ORDER BY id LIMIT 101")?
+                    .query_map(params![id,after,lower,upper], |r|Ok(json!({"id":r.get::<_,i64>(0)?,"actor":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"from":r.get::<_,Option<String>>(3)?,"to":r.get::<_,Option<String>>(4)?,"afterReply":r.get::<_,i64>(5)?,"createdAt":r.get::<_,i64>(6)?})))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let more = data.len() > 100;
+                data.truncate(100);
+                let cursor = if more {
+                    data.last().map(|e| e["id"].clone()).unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
+                json!({"data":data,"nextCursor":cursor})
             }
             "list_subscribers" => {
                 let kind = string(p, "kind", 20)?;
@@ -863,6 +916,216 @@ mod tests {
         let alice = store.board_human("alice").unwrap();
         let bob = store.board_human("bob").unwrap();
         (dir, store, alice, bob)
+    }
+    #[test]
+    fn topic_event_migration_starts_without_inventing_old_history() {
+        let (dir, s, a, _b) = setup();
+        let id = s
+            .board(
+                &a,
+                "create_topic",
+                &json!({"channel":1,"body":"Existing topic"}),
+            )
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        s.0.lock().unwrap().execute_batch("DROP TRIGGER board_subscription_insert_event; DROP TRIGGER board_subscription_update_event; DROP TABLE board_topic_events;").unwrap();
+        drop(s);
+        let s = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            s.board(&a, "list_topic_events", &json!({"topic":id}))
+                .unwrap()["data"],
+            json!([])
+        );
+        s.board(
+            &a,
+            "set_subscription",
+            &json!({"kind":"topic","target":id,"subscribed":true}),
+        )
+        .unwrap();
+        assert_eq!(
+            s.board(&a, "list_topic_events", &json!({"topic":id}))
+                .unwrap()["data"],
+            json!([])
+        );
+        s.board(
+            &a,
+            "set_subscription",
+            &json!({"kind":"topic","target":id,"subscribed":false}),
+        )
+        .unwrap();
+        assert_eq!(
+            s.board(&a, "list_topic_events", &json!({"topic":id}))
+                .unwrap()["data"][0]["kind"],
+            "unsubscribed"
+        );
+    }
+    #[test]
+    fn topic_events_record_changes_once_without_notifying_subscribers() {
+        let (_dir, s, a, b) = setup();
+        let id = s
+            .board(&a, "create_topic", &json!({"channel":1,"body":"Events"}))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let events = || {
+            s.board(&a, "list_topic_events", &json!({"topic":id}))
+                .unwrap()["data"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(events().len(), 1);
+        assert_eq!(events()[0]["kind"], "subscribed");
+        let request =
+            json!({"kind":"topic","target":id,"subscribed":true,"requestId":"event-subscribe"});
+        s.board(&b, "set_subscription", &request).unwrap();
+        s.board(&b, "set_subscription", &request).unwrap();
+        s.board(
+            &b,
+            "set_subscription",
+            &json!({"kind":"topic","target":id,"subscribed":true}),
+        )
+        .unwrap();
+        assert_eq!(events().len(), 2);
+        assert!(s.board_pending(&a.id).unwrap().is_empty());
+        assert!(s.board_pending(&b.id).unwrap().is_empty());
+        s.board(
+            &b,
+            "set_subscription",
+            &json!({"kind":"topic","target":id,"subscribed":false}),
+        )
+        .unwrap();
+        assert_eq!(events().last().unwrap()["kind"], "unsubscribed");
+        s.board(&a, "post_reply", &json!({"topic":id,"body":"Hello @bob"}))
+            .unwrap();
+        assert_eq!(events().last().unwrap()["kind"], "subscribed");
+        assert_eq!(s.board_pending(&b.id).unwrap().len(), 1);
+        let before = events().len();
+        s.board(
+            &a,
+            "update_topic",
+            &json!({"topic":id,"status":"working","title":"Renamed","assignee":b.id}),
+        )
+        .unwrap();
+        let changed = events();
+        assert_eq!(changed.len(), before + 3);
+        assert_eq!(changed[before]["kind"], "title");
+        assert_eq!(changed[before + 1]["from"], "discussion");
+        assert_eq!(changed[before + 1]["to"], "working");
+        assert_eq!(changed[before + 2]["to"], b.id);
+        assert_eq!(s.board_pending(&b.id).unwrap().len(), 2);
+        s.board(
+            &a,
+            "update_topic",
+            &json!({"topic":id,"status":"working","title":"Renamed","assignee":b.id}),
+        )
+        .unwrap();
+        assert_eq!(events().len(), changed.len());
+        assert!(
+            s.board(&a, "list_topic_events", &json!({"topic":i64::MAX}))
+                .is_err()
+        );
+        assert!(
+            s.board(&a, "list_topic_events", &json!({"topic":id,"after":-1}))
+                .is_err()
+        );
+    }
+    #[test]
+    fn topic_event_pages_follow_post_boundaries_and_survive_reopen() {
+        let (dir, s, a, b) = setup();
+        let id = s
+            .board(&a, "create_topic", &json!({"channel":1,"body":"Events"}))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        for n in 0..19 {
+            s.board(
+                &a,
+                "post_reply",
+                &json!({"topic":id,"body":format!("Reply {n}")}),
+            )
+            .unwrap();
+        }
+        s.board(
+            &b,
+            "set_subscription",
+            &json!({"kind":"topic","target":id,"subscribed":true}),
+        )
+        .unwrap();
+        let first = s
+            .board(&a, "list_topic_events", &json!({"topic":id,"page":1}))
+            .unwrap();
+        assert_eq!(first["data"].as_array().unwrap().len(), 2);
+        let reply = s
+            .board(&a, "post_reply", &json!({"topic":id,"body":"Page two"}))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        s.board(
+            &b,
+            "set_subscription",
+            &json!({"kind":"topic","target":id,"subscribed":false}),
+        )
+        .unwrap();
+        let second = s
+            .board(&a, "list_topic_events", &json!({"topic":id,"page":2}))
+            .unwrap();
+        assert_eq!(second["data"].as_array().unwrap().len(), 1);
+        assert_eq!(second["data"][0]["afterReply"], reply);
+        assert_eq!(
+            first,
+            s.board(&a, "list_topic_events", &json!({"topic":id,"page":1}))
+                .unwrap()
+        );
+        for n in 0..205 {
+            s.board(
+                &b,
+                "set_subscription",
+                &json!({"kind":"topic","target":id,"subscribed":n%2==0}),
+            )
+            .unwrap();
+        }
+        let mut ids = BTreeSet::new();
+        let mut after = 0;
+        loop {
+            let chunk = s
+                .board(
+                    &a,
+                    "list_topic_events",
+                    &json!({"topic":id,"page":0,"after":after}),
+                )
+                .unwrap();
+            assert!(chunk["data"].as_array().unwrap().len() <= 100);
+            for event in chunk["data"].as_array().unwrap() {
+                assert!(ids.insert(event["id"].as_i64().unwrap()));
+            }
+            if let Some(next) = chunk["nextCursor"].as_i64() {
+                after = next;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(ids.len(), 206);
+        let posts = s
+            .board(&a, "read_topic", &json!({"topic":id,"page":2}))
+            .unwrap();
+        assert_eq!(posts["postCount"], 21);
+        assert_eq!(posts["pageCount"], 2);
+        assert!(
+            s.board(&a, "list_topic_events", &json!({"topic":id,"page":3}))
+                .is_err()
+        );
+        let before = s
+            .board(&a, "list_topic_events", &json!({"topic":id}))
+            .unwrap();
+        drop(s);
+        let s = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            before,
+            s.board(&a, "list_topic_events", &json!({"topic":id}))
+                .unwrap()
+        );
     }
     #[test]
     fn subscriber_lists_follow_target_membership_and_active_accounts() {

@@ -65,6 +65,7 @@ const reads = new Set([
   "read_attachment",
   "agent_subscriptions",
   "list_subscribers",
+  "list_topic_events",
 ]);
 export const board = (op, body = {}) =>
   api(

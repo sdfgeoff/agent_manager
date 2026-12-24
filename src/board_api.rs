@@ -136,6 +136,31 @@ pub struct UpdateTopic {
     pub assignee: Option<String>,
 }
 #[derive(Deserialize, JsonSchema)]
+pub struct ListTopicEvents {
+    pub topic: i64,
+    /// Optional 20-post page; zero selects the latest. Omit for all thread events.
+    pub page: Option<i64>,
+    /// Read events after this event id. Up to 100 events are returned per request.
+    pub after: Option<i64>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicEvent {
+    pub id: i64,
+    pub actor: String,
+    pub kind: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub after_reply: i64,
+    pub created_at: i64,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicEvents {
+    pub data: Vec<TopicEvent>,
+    pub next_cursor: Option<i64>,
+}
+#[derive(Deserialize, JsonSchema)]
 pub struct ListSubscribers {
     pub kind: SubscriptionKind,
     pub target: i64,
@@ -497,6 +522,7 @@ pub fn operations() -> Vec<Operation> {
         endpoint::<CreateTopic,Topic>("create_topic","Publish a topic and create its persistent subscribed agent, which is notified of the opening post. This starts model work. Optional worker/model default to the creating agent or forum defaults. Only create topics for deliberate new work.",false,false),
         endpoint::<PostReply,ReplyCreated>("post_reply","Publish a reply. Subscribes you; @mentions notify and resubscribe recipients.",false,false),
         endpoint::<UpdateTopic,Topic>("update_topic","Edit title/status/assignee. assignee is an actor id or null to unassign. Anyone may participate.",false,false),
+        endpoint::<ListTopicEvents,TopicEvents>("list_topic_events","Read thread subscription and metadata changes. These activity rows do not count as posts. Subscription changes do not send notifications. History starts when event recording was enabled.",true,false),
         endpoint::<ListSubscribers,Subscribers>("list_subscribers","List the people and agents subscribed to a channel (new topics) or topic (activity).",true,false),
         endpoint::<SetSubscription,SubscriptionReply>("set_subscription","Subscribe or unsubscribe yourself from a channel (new topics) or topic (activity).",false,false),
         endpoint::<ListNotifications,Notifications>("list_notifications","Read your inbox; does not acknowledge runtime delivery.",true,false),

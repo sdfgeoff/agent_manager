@@ -1,3 +1,4 @@
+import { ThreadTimeline } from "./ThreadTimeline";
 import { Subscribers } from "./Subscribers";
 import { ThreadAgentOptions, ThreadAgentStatus } from "./ThreadAgents";
 import { ReminderDialog } from "./Reminders";
@@ -772,38 +773,14 @@ function TopicDetail({ id, onClose, view, onViewChange }) {
             />
           )}
           <div className="replies-heading">
-            <h3>Posts</h3>
+            <h3>Thread</h3>
           </div>
           {pagination("top")}
-          {[
-            ...(topic.page === 1
-              ? [
-                  {
-                    id: "opening",
-                    author: topic.author,
-                    createdAt: topic.createdAt,
-                    body: topic.body,
-                    attachments: topic.attachments,
-                  },
-                ]
-              : []),
-            ...topic.replies,
-          ].map((r) => (
-            <article
-              className={
-                "post" + (String(r.id) === reply ? " search-focus" : "")
-              }
-              id={r.id === "opening" ? "topic-post-" + id : "reply-" + r.id}
-              key={r.id}
-            >
-              <div className="post-by">
-                <Person id={r.author} />
-                <time>{new Date(r.createdAt * 1000).toLocaleString()}</time>
-              </div>
-              <RichText text={r.body} />
-              <Attachments files={r.attachments} />
-            </article>
-          ))}
+          <ThreadTimeline
+            key={`${id}:${topic.page}`}
+            topic={topic}
+            reply={reply}
+          />
           {pagination("bottom")}
           <Composer
             draftKey={`reply:${id}`}
